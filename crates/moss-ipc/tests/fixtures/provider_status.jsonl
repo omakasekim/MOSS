@@ -1,0 +1,11 @@
+{"schema_version":1,"provider":"proxy","status":"up"}
+{"schema_version":1,"provider":"tor","status":"up"}
+{"schema_version":1,"provider":"mesh","status":"unknown"}
+{"schema_version":1,"provider":"radio","status":"down"}
+{"schema_version":1,"provider":"yggdrasil","status":"up"}
+{"schema_version":1,"provider":"cjdns","status":"down"}
+{"schema_version":1,"provider":"bird2","status":"up"}
+{"schema_version":1,"provider":"wireguard","status":"up"}
+{"schema_version":1,"provider":"netsukuku","status":"unknown"}
+{"schema_version":1,"provider":"rnsd","status":"up"}
+{"schema_version":1,"provider":"rnode","status":"down"}

@@ -1,0 +1,29 @@
+[package]
+name = "moss"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["smithay-backend"]
+smithay-backend = ["dep:smithay"]
+drm-backend = [
+    "smithay-backend",
+    "smithay/backend_drm",
+    "smithay/backend_gbm",
+    "smithay/backend_libinput",
+    "smithay/backend_session_libseat",
+    "smithay/backend_udev",
+    "smithay/renderer_gl",
+]
+
+[dependencies]
+calloop = "0.14"
+libc = "0.2"
+moss-ipc = { path = "../moss-ipc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = { version = "0.8", features = ["parse"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay = { version = "0.7", default-features = false, features = ["backend_winit", "wayland_frontend"], optional = true }

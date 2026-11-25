@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/moss-ipc", "crates/moss", "crates/mossctl", "crates/moss-hud", "crates/moss-launch", "crates/moss-ledger"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+

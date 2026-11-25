@@ -1,0 +1,24 @@
+# MOSS user configuration template
+
+[general]
+terminal = "foot"
+backend = "nested" # nested (Winit) or drm (Linux DRM/KMS)
+launch_mode = "choose" # show GUI / CLI picker when `moss` starts
+launcher = "moss-launch"
+cli_shell = "" # empty uses $SHELL, then /bin/sh
+layout = "bsp" # bsp, master-stack, floating, monocle
+inner_gap = 5
+outer_gap = 10
+border_width = 2
+
+[colors]
+border_active = "#89b4fa"
+border_inactive = "#45475a"
+
+[startup]
+commands = []
+
+# The startup picker is shown on each launch while launch_mode = "choose".
+# CLI mode opens the configured shell inside the current terminal.
+# Keybindings: Super+Return terminal, Super+D launcher, Super+Q close active window.
+# Startup picker: arrow keys move the selection; Enter confirms GUI or CLI mode.

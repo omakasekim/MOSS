@@ -1,0 +1,9 @@
+[package]
+name = "moss-ledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = "1"
+sha2 = "0.10"
