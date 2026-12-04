@@ -8,6 +8,7 @@ use moss_ipc::{Command, Request, RequestFrame, ResponseFrame, MAX_FRAME_BYTES, P
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
@@ -31,6 +32,32 @@ impl IpcState for CompositorState {
     }
 }
 
+/// Remove a socket file left behind by a compositor that exited without
+/// cleaning up, so `bind` does not fail with "address in use". A socket that
+/// still accepts connections belongs to a running instance and is kept; a
+/// path that is not a socket is never deleted.
+fn remove_stale_socket(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{} exists and is not a socket", path.display()),
+        ));
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err(io::Error::new(
+            ErrorKind::AddrInUse,
+            format!("another MOSS instance is listening on {}", path.display()),
+        )),
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => fs::remove_file(path),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn register<S: IpcState + 'static>(
     handle: &LoopHandle<'_, S>,
     path: &Path,
@@ -38,7 +65,11 @@ pub fn register<S: IpcState + 'static>(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    remove_stale_socket(path)?;
     let listener = UnixListener::bind(path)?;
+    // The protocol can spawn shell commands, so only the owner may connect,
+    // whatever the process umask is.
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     let source = Generic::new(listener, Interest::READ, PollMode::Level);
     let source_handle = handle.clone();
@@ -247,6 +278,53 @@ mod tests {
         assert_eq!(response.id, 77);
         assert!(matches!(response.reply, Reply::Data(_)));
         drop(client);
+        drop(event_loop);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn temp_socket(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("moss-{tag}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn register_replaces_a_stale_socket_left_by_a_crash() {
+        let path = temp_socket("stale");
+        // A listener that is dropped leaves its socket file behind; bind()
+        // on it used to fail with "address in use".
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let event_loop = calloop::EventLoop::<CompositorState>::try_new().unwrap();
+        register(&event_loop.handle(), &path).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(event_loop);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn register_refuses_to_steal_a_live_socket_or_clobber_a_file() {
+        let path = temp_socket("live");
+        let _live = UnixListener::bind(&path).unwrap();
+        let event_loop = calloop::EventLoop::<CompositorState>::try_new().unwrap();
+        let err = register(&event_loop.handle(), &path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AddrInUse);
+        std::fs::remove_file(&path).unwrap();
+
+        std::fs::write(&path, b"not a socket").unwrap();
+        let err = register(&event_loop.handle(), &path).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn socket_is_owner_only() {
+        let path = temp_socket("mode");
+        let event_loop = calloop::EventLoop::<CompositorState>::try_new().unwrap();
+        register(&event_loop.handle(), &path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket mode {mode:o}");
         drop(event_loop);
         std::fs::remove_file(path).unwrap();
     }

@@ -17,14 +17,37 @@ pub const PROTOCOL_VERSION: &str = "0.1.0";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Resolve the compositor socket, honoring `MOSS_SOCKET` first and then XDG.
+/// Without `XDG_RUNTIME_DIR` the socket lives in `/run/user/<uid>` of the
+/// *calling* user (not a hard-coded uid 1000, which would point other users at
+/// someone else's runtime directory).
 pub fn socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("MOSS_SOCKET") {
+    socket_path_from(
+        std::env::var_os("MOSS_SOCKET"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        current_uid(),
+    )
+}
+
+/// Pure resolution logic behind [`socket_path`]. Empty variables are treated
+/// as unset (an empty runtime dir would otherwise yield a relative path).
+fn socket_path_from(
+    moss_socket: Option<std::ffi::OsString>,
+    runtime_dir: Option<std::ffi::OsString>,
+    uid: u32,
+) -> PathBuf {
+    if let Some(path) = moss_socket.filter(|p| !p.is_empty()) {
         return path.into();
     }
-    std::env::var_os("XDG_RUNTIME_DIR")
+    runtime_dir
+        .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/user/1000"))
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}")))
         .join("moss.sock")
+}
+
+fn current_uid() -> u32 {
+    // SAFETY: getuid(2) takes no arguments, cannot fail and has no side effects.
+    unsafe { libc::getuid() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,6 +298,28 @@ pub fn read_frame<R: BufRead, T: DeserializeOwned>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn socket_path_prefers_moss_socket_then_xdg_then_caller_uid() {
+        assert_eq!(
+            socket_path_from(Some("/tmp/x.sock".into()), Some("/run/user/5".into()), 7),
+            PathBuf::from("/tmp/x.sock")
+        );
+        assert_eq!(
+            socket_path_from(None, Some("/run/user/5".into()), 7),
+            PathBuf::from("/run/user/5/moss.sock")
+        );
+        // Used to be /run/user/1000/moss.sock regardless of the caller.
+        assert_eq!(
+            socket_path_from(None, None, 1001),
+            PathBuf::from("/run/user/1001/moss.sock")
+        );
+        // Empty variables are ignored instead of producing a relative path.
+        assert_eq!(
+            socket_path_from(Some("".into()), Some("".into()), 42),
+            PathBuf::from("/run/user/42/moss.sock")
+        );
+    }
 
     #[test]
     fn request_round_trip_uses_versioned_json_lines() {
