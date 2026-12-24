@@ -6,9 +6,9 @@
 
 use crate::{
     config::Config,
-    handlers::wayland::{client_data, WaylandState},
-    ipc_server,
-    state::{CompositorState as LayoutState, Rect},
+    handlers::wayland::{client_data, linux_input_code, WaylandState},
+    ipc_server, process,
+    state::CompositorState as LayoutState,
 };
 use calloop::EventLoop;
 use smithay::{
@@ -45,15 +45,11 @@ use smithay::{
         wayland_server::Display,
     },
     utils::{DeviceFd, Transform},
-    wayland::{
-        compositor::{with_surface_tree_downward, SurfaceAttributes, TraversalAction},
-        socket::ListeningSocketSource,
-    },
+    wayland::socket::ListeningSocketSource,
 };
 use std::{
     error::Error,
     path::PathBuf,
-    process::Command,
     time::{Duration, Instant},
 };
 
@@ -67,11 +63,7 @@ pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
     let mut event_loop: EventLoop<WaylandState> = EventLoop::try_new()?;
     let mut display: Display<WaylandState> = Display::new()?;
     let display_handle = display.handle();
-    let layout = LayoutState::from_settings(
-        &config.general.layout,
-        config.general.inner_gap,
-        config.general.outer_gap,
-    );
+    let layout = LayoutState::from_config(config);
     let mut state = WaylandState::new(display_handle.clone(), layout);
     ipc_server::register(&event_loop.handle(), &moss_ipc::socket_path())?;
 
@@ -109,12 +101,6 @@ pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
     );
     state.output.set_preferred(wayland_mode);
     state.update_output_size(wayland_mode.size.w, wayland_mode.size.h);
-    state.layout.output = Rect {
-        x: 0,
-        y: 0,
-        width: wayland_mode.size.w.max(1) as u32,
-        height: wayland_mode.size.h.max(1) as u32,
-    };
 
     let allocator = Allocator::new(
         gbm.clone(),
@@ -166,17 +152,13 @@ pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
         .udev_assign_seat(&seat_name)
         .map_err(|error| format!("could not assign libinput to seat {seat_name}: {error:?}"))?;
     let mut libinput_for_session = libinput.clone();
-    let terminal = config.general.terminal.clone();
-    let launcher = config.general.launcher.clone();
     event_loop.handle().insert_source(
         LibinputInputBackend::new(libinput),
         move |event, _, state| {
             if let InputEvent::Keyboard { event } = event {
-                state.handle_keybinding(
-                    event.key_code().raw(),
+                let used = state.handle_keybinding(
+                    linux_input_code(event.key_code().raw()),
                     event.state() == KeyState::Pressed,
-                    &terminal,
-                    &launcher,
                 );
                 let _ = keyboard.input::<(), _>(
                     state,
@@ -184,7 +166,10 @@ pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
                     event.state(),
                     0.into(),
                     0,
-                    |_, _, _| FilterResult::Forward,
+                    |_, _, _| match used {
+                        true => FilterResult::Intercept(()),
+                        false => FilterResult::Forward,
+                    },
                 );
             }
         },
@@ -208,7 +193,7 @@ pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
         .handle()
         .insert_source(session_notifier, move |event, _, _| match event {
             SessionEvent::PauseSession => {
-                let _ = libinput_for_session.suspend();
+                libinput_for_session.suspend();
                 manager_for_session.borrow_mut().pause();
             }
             SessionEvent::ActivateSession => {
@@ -237,7 +222,7 @@ pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
         })?;
 
     display.flush_clients()?;
-    spawn_startup_processes(config);
+    process::spawn_startup(config);
     let started = Instant::now();
     loop {
         display.dispatch_clients(&mut state)?;
@@ -245,9 +230,10 @@ pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
         if state.layout.quit_requested {
             break;
         }
+        state.sync_clients();
         render_output(&mut state, &mut renderer, &mut output.borrow_mut())?;
         display.flush_clients()?;
-        send_frame_callbacks(&state, started.elapsed().as_millis() as u32);
+        state.send_frame_callbacks(started.elapsed().as_millis() as u32);
     }
     let _ = output.borrow_mut().commit_frame();
     Ok(())
@@ -303,30 +289,20 @@ fn render_output(
     renderer: &mut GlesRenderer,
     output: &mut DrmOutputHandle,
 ) -> Result<(), Box<dyn Error>> {
-    state.layout.retile();
-    let mut elements: Vec<RenderElement> = Vec::new();
-    for surface in state.xdg_shell_state.toplevel_surfaces() {
-        if let Some(rect) = state.rect_for_surface(surface.wl_surface()) {
-            elements.extend(render_elements_from_surface_tree(
+    let elements: Vec<RenderElement> = state
+        .scene()
+        .iter()
+        .flat_map(|(surface, position)| {
+            render_elements_from_surface_tree(
                 renderer,
-                surface.wl_surface(),
-                (rect.loc.x, rect.loc.y),
+                surface,
+                *position,
                 1.0,
                 1.0,
                 Kind::Unspecified,
-            ));
-        }
-    }
-    for layer in &state.layer_surfaces {
-        elements.extend(render_elements_from_surface_tree(
-            renderer,
-            layer.wl_surface(),
-            (0, 0),
-            1.0,
-            1.0,
-            Kind::Unspecified,
-        ));
-    }
+            )
+        })
+        .collect();
     let frame = output
         .render_frame(
             renderer,
@@ -353,58 +329,4 @@ fn render_output(
             .map_err(|error| format!("DRM frame submission failed: {error}"))?;
     }
     Ok(())
-}
-
-fn spawn_startup_processes(config: &Config) {
-    spawn_terminal(&config.general.terminal);
-    for command in &config.startup.commands {
-        if let Err(error) = Command::new("/bin/sh").arg("-lc").arg(command).spawn() {
-            eprintln!("moss: could not start startup command: {error}");
-        }
-    }
-}
-
-fn spawn_terminal(configured: &str) {
-    let mut candidates = Vec::new();
-    if !configured.trim().is_empty() {
-        candidates.push(configured.trim());
-    }
-    for fallback in ["foot", "alacritty", "xterm"] {
-        if !candidates.contains(&fallback) {
-            candidates.push(fallback);
-        }
-    }
-    for candidate in candidates {
-        let mut parts = candidate.split_whitespace();
-        let Some(program) = parts.next() else {
-            continue;
-        };
-        match Command::new(program).args(parts).spawn() {
-            Ok(_) => return,
-            Err(error) => eprintln!("moss: could not start terminal '{program}': {error}"),
-        }
-    }
-    eprintln!("moss: no terminal found (tried configured terminal, foot, alacritty, xterm)");
-}
-
-fn send_frame_callbacks(state: &WaylandState, time: u32) {
-    for surface in state.xdg_shell_state.toplevel_surfaces() {
-        with_surface_tree_downward(
-            surface.wl_surface(),
-            (),
-            |_, _, &()| TraversalAction::DoChildren(()),
-            |_surface, states, &()| {
-                for callback in states
-                    .cached_state
-                    .get::<SurfaceAttributes>()
-                    .current()
-                    .frame_callbacks
-                    .drain(..)
-                {
-                    callback.done(time);
-                }
-            },
-            |_, _, &()| true,
-        );
-    }
 }

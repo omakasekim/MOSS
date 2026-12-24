@@ -2,6 +2,7 @@ mod backend;
 mod config;
 mod handlers;
 pub mod ipc_server;
+mod process;
 pub mod startup;
 pub mod state;
 
@@ -19,20 +20,13 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    let Some(explicit) = parse_args(&args)? else {
         println!("Usage: moss [--mode=gui|cli]\n\nWithout --mode, the configured launch_mode is used (choose shows the interactive picker).\nCLI mode starts a shell; GUI mode starts the Smithay backend.");
         return Ok(());
-    }
+    };
     let config = Config::load()?;
-    let explicit = args
-        .iter()
-        .find_map(|arg| arg.strip_prefix("--mode=").map(str::to_owned));
-    let mode = match explicit.as_deref() {
-        Some("gui") => Mode::Gui,
-        Some("cli") => Mode::Cli,
-        Some(other) => {
-            return Err(format!("unknown mode '{other}'; use --mode=gui or --mode=cli").into())
-        }
+    let mode = match explicit {
+        Some(mode) => mode,
         None => match config.general.launch_mode {
             LaunchMode::Gui => Mode::Gui,
             LaunchMode::Cli => Mode::Cli,
@@ -43,6 +37,31 @@ fn run() -> Result<(), Box<dyn Error>> {
         Mode::Gui => backend::run_gui(&config),
         Mode::Cli => run_cli(&config.general.cli_shell),
     }
+}
+
+/// The mode asked for, if any. `None` instead of a result asks for the help text.
+fn parse_args(args: &[String]) -> Result<Option<Option<Mode>>, String> {
+    let mut mode = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "--help" | "-h" => return Ok(None),
+            "--mode" => args.next().map(String::as_str).unwrap_or_default(),
+            other => other
+                .strip_prefix("--mode=")
+                .ok_or_else(|| format!("unknown argument '{other}'; see moss --help"))?,
+        };
+        mode = Some(match value {
+            "gui" => Mode::Gui,
+            "cli" => Mode::Cli,
+            other => {
+                return Err(format!(
+                    "unknown mode '{other}'; use --mode=gui or --mode=cli"
+                ))
+            }
+        });
+    }
+    Ok(Some(mode))
 }
 
 fn run_cli(configured_shell: &str) -> Result<(), Box<dyn Error>> {
@@ -58,4 +77,23 @@ fn run_cli(configured_shell: &str) -> Result<(), Box<dyn Error>> {
         return Err(format!("CLI shell exited with {status}").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_are_checked() {
+        let parse =
+            |args: &[&str]| parse_args(&args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+        assert_eq!(parse(&[]), Ok(Some(None)));
+        assert_eq!(parse(&["--mode=cli"]), Ok(Some(Some(Mode::Cli))));
+        assert_eq!(parse(&["--mode", "gui"]), Ok(Some(Some(Mode::Gui))));
+        assert_eq!(parse(&["-h"]), Ok(None));
+        // These used to be ignored, so the picker came up instead.
+        for bad in [&["--mod=gui"][..], &["gui"], &["--mode"], &["--mode=x"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
 }

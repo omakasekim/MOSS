@@ -11,6 +11,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::time::Duration;
 
 struct IpcClient {
     stream: UnixStream,
@@ -90,23 +91,18 @@ pub fn register<S: IpcState + 'static>(
                             // SAFETY: only connection buffers and I/O are mutated; the registered
                             // file descriptor itself remains in place until calloop removes it.
                             let client = unsafe { client.get_mut() };
-                            match read_request(client) {
+                            let response = match read_request(client) {
                                 Ok(Some(frame)) => {
-                                    let response = handle_request(
-                                        frame,
-                                        state.compositor_state(),
-                                        &client.stream,
-                                    );
-                                    let result =
-                                        moss_ipc::write_frame(&mut &client.stream, &response);
-                                    if result.is_err() {
-                                        return Ok(PostAction::Remove);
-                                    }
-                                    Ok(PostAction::Remove)
+                                    handle_request(frame, state.compositor_state(), &client.stream)
                                 }
-                                Ok(None) => Ok(PostAction::Continue),
-                                Err(_) => Ok(PostAction::Remove),
-                            }
+                                Ok(None) => return Ok(PostAction::Continue),
+                                Err(error) if error.kind() == ErrorKind::InvalidData => {
+                                    ResponseFrame::error(0, "invalid_request", error.to_string())
+                                }
+                                Err(_) => return Ok(PostAction::Remove),
+                            };
+                            let _ = send_response(&client.stream, &response);
+                            Ok(PostAction::Remove)
                         });
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => break,
@@ -116,6 +112,20 @@ pub fn register<S: IpcState + 'static>(
             Ok(PostAction::Continue)
         })
         .map_err(|error| io::Error::other(format!("failed to register MOSS IPC listener: {error}")))
+}
+
+/// How long a client may take to receive its answer before the compositor moves on.
+const RESPONSE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Sends a whole response. A list of many windows is larger than a socket buffer, and a
+/// nonblocking write would cut it off in the middle.
+fn send_response(stream: &UnixStream, response: &ResponseFrame) -> io::Result<()> {
+    stream.set_write_timeout(Some(RESPONSE_TIMEOUT))?;
+    stream.set_nonblocking(false)?;
+    let result = moss_ipc::write_frame(&mut &*stream, response).map_err(io::Error::other);
+    // A subscription keeps using this socket, for events that must never block.
+    stream.set_nonblocking(true)?;
+    result
 }
 
 fn read_request(client: &mut IpcClient) -> io::Result<Option<RequestFrame>> {
@@ -143,7 +153,9 @@ fn read_request(client: &mut IpcClient) -> io::Result<Option<RequestFrame>> {
                         frame.pop();
                     }
                     let request: RequestFrame =
-                        serde_json::from_slice(&frame).map_err(io::Error::other)?;
+                        serde_json::from_slice(&frame).map_err(|error| {
+                            io::Error::new(ErrorKind::InvalidData, error.to_string())
+                        })?;
                     return Ok(Some(request));
                 }
             }
@@ -171,16 +183,18 @@ fn handle_request(
         );
     }
     match frame.request {
-        Request::Command(Command::Spawn(command)) => {
-            let result = std::process::Command::new("/bin/sh")
-                .arg("-lc")
-                .arg(command)
-                .spawn();
-            match result {
-                Ok(_) => ResponseFrame::ok(id),
-                Err(error) => ResponseFrame::error(id, "spawn_failed", error.to_string()),
+        Request::Command(Command::Spawn(command)) => match crate::process::spawn_shell(&command) {
+            Ok(()) => ResponseFrame::ok(id),
+            Err(error) => ResponseFrame::error(id, "spawn_failed", error.to_string()),
+        },
+        Request::Command(Command::ReloadConfig) => match crate::config::Config::load() {
+            Ok(config) => {
+                let events = state.reconfigure(&config);
+                state.publish(&events);
+                ResponseFrame::ok(id)
             }
-        }
+            Err(error) => ResponseFrame::error(id, "reload_failed", error.to_string()),
+        },
         Request::Command(Command::Quit) => {
             let events = state.apply(&Command::Quit).unwrap_or_default();
             state.publish(&events);
@@ -280,6 +294,68 @@ mod tests {
         drop(client);
         drop(event_loop);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Sends raw bytes to a served socket and returns the answer.
+    fn exchange(tag: &str, mut state: CompositorState, request: &[u8]) -> ResponseFrame {
+        use std::io::Write;
+        let path = temp_socket(tag);
+        let mut event_loop = calloop::EventLoop::<CompositorState>::try_new().unwrap();
+        register(&event_loop.handle(), &path).unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        client.write_all(request).unwrap();
+        let reader =
+            std::thread::spawn(move || moss_ipc::read_frame(&mut std::io::BufReader::new(client)));
+        while !reader.is_finished() {
+            event_loop
+                .dispatch(Some(Duration::from_millis(5)), &mut state)
+                .unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+        reader.join().unwrap().unwrap().expect("no answer")
+    }
+
+    #[test]
+    fn a_reply_larger_than_the_socket_buffer_arrives_whole() {
+        let mut state = CompositorState::default();
+        for i in 0..3000 {
+            state.add_window(format!("window {i} {}", "x".repeat(200)));
+        }
+        let mut bytes = Vec::new();
+        moss_ipc::write_frame(&mut bytes, &request(5, Request::Query(Query::GetWindows))).unwrap();
+        let Reply::Data(windows) = exchange("large", state, &bytes).reply else {
+            panic!("expected data");
+        };
+        assert_eq!(windows.as_array().unwrap().len(), 3000);
+    }
+
+    #[test]
+    fn a_malformed_request_is_answered_with_its_error() {
+        let response = exchange("malformed", CompositorState::default(), b"{\"id\":1}\n");
+        let Reply::Error { code, .. } = response.reply else {
+            panic!("expected an error");
+        };
+        assert_eq!(code, "invalid_request");
+    }
+
+    #[test]
+    fn reloading_applies_the_settings_and_tells_subscribers() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let mut state = CompositorState::default();
+        state.add_subscriber(server, 9, vec![EventKind::ConfigReloaded]);
+        let config = toml::from_str(
+            "[general]\ninner_gap = 1\nouter_gap = 2\nlayout = 'monocle'\nterminal = 'xterm'\n",
+        )
+        .unwrap();
+        let events = state.reconfigure(&config);
+        state.publish(&events);
+        assert_eq!((state.inner_gap, state.outer_gap), (1, 2));
+        assert_eq!(state.workspaces[&4].layout, moss_ipc::Layout::Monocle);
+        assert_eq!(state.terminal, "xterm");
+        let event: ResponseFrame = moss_ipc::read_frame(&mut std::io::BufReader::new(client))
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.reply, Reply::Event(Event::ConfigReloaded));
     }
 
     fn temp_socket(tag: &str) -> std::path::PathBuf {

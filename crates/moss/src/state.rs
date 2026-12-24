@@ -1,3 +1,4 @@
+use crate::config::Config;
 use moss_ipc::{Command, Direction, Event, EventKind, Layout, Query};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
@@ -41,7 +42,123 @@ pub struct CompositorState {
     pub inner_gap: u32,
     pub outer_gap: u32,
     pub output: Rect,
+    /// Space along the output's edges that bars have reserved.
+    pub reserved: Reserved,
+    /// Programs behind the terminal and launcher keybindings.
+    pub terminal: String,
+    pub launcher: String,
+    close_requests: Vec<String>,
     next_id: u64,
+}
+
+/// Largest gap in pixels. Beyond this no window would be visible on any real output.
+pub const MAX_GAP: u32 = 1000;
+
+/// Space taken from each edge of the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reserved {
+    pub top: u32,
+    pub bottom: u32,
+    pub left: u32,
+    pub right: u32,
+}
+
+/// What a layer-shell client asked for: a size (0 means as large as possible), the edges it
+/// is attached to, its distance from them, and the depth of the strip it reserves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayerRequest {
+    pub width: u32,
+    pub height: u32,
+    pub top: bool,
+    pub bottom: bool,
+    pub left: bool,
+    pub right: bool,
+    pub margin_top: i32,
+    pub margin_bottom: i32,
+    pub margin_left: i32,
+    pub margin_right: i32,
+    pub exclusive: u32,
+}
+
+impl LayerRequest {
+    /// Where the surface goes on `output`.
+    pub fn place(&self, output: Rect) -> Rect {
+        let axis = |start: i32, total: u32, size: u32, near: bool, far: bool, m0: i32, m1: i32| {
+            let (m0, m1) = (i64::from(m0), i64::from(m1));
+            let total = i64::from(total);
+            let length = match i64::from(size) {
+                0 => total - if near { m0 } else { 0 } - if far { m1 } else { 0 },
+                size => size,
+            }
+            .clamp(1, total.max(1));
+            let offset = match (near, far) {
+                (true, false) => m0,
+                (false, true) => total - length - m1,
+                _ => (total - length) / 2,
+            };
+            let position = (i64::from(start) + offset).clamp(i32::MIN.into(), i32::MAX.into());
+            (position as i32, length as u32)
+        };
+        let (x, width) = axis(
+            output.x,
+            output.width,
+            self.width,
+            self.left,
+            self.right,
+            self.margin_left,
+            self.margin_right,
+        );
+        let (y, height) = axis(
+            output.y,
+            output.height,
+            self.height,
+            self.top,
+            self.bottom,
+            self.margin_top,
+            self.margin_bottom,
+        );
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Adds the strip this surface reserves. It only has one if it is attached to a single
+    /// edge, or to an edge and both edges next to it.
+    pub fn reserve(&self, reserved: &mut Reserved) {
+        if self.exclusive == 0 {
+            return;
+        }
+        let depth = |margin: i32| self.exclusive.saturating_add_signed(margin);
+        match (self.top, self.bottom, self.left, self.right) {
+            (true, false, left, right) if left == right => {
+                reserved.top = reserved.top.saturating_add(depth(self.margin_top));
+            }
+            (false, true, left, right) if left == right => {
+                reserved.bottom = reserved.bottom.saturating_add(depth(self.margin_bottom));
+            }
+            (top, bottom, true, false) if top == bottom => {
+                reserved.left = reserved.left.saturating_add(depth(self.margin_left));
+            }
+            (top, bottom, false, true) if top == bottom => {
+                reserved.right = reserved.right.saturating_add(depth(self.margin_right));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The layout with this name in the configuration file.
+pub fn layout_by_name(name: &str) -> Option<Layout> {
+    match name.to_ascii_lowercase().as_str() {
+        "bsp" => Some(Layout::Bsp),
+        "master-stack" | "master_stack" => Some(Layout::MasterStack),
+        "floating" => Some(Layout::Floating),
+        "monocle" => Some(Layout::Monocle),
+        _ => None,
+    }
 }
 
 impl Default for Workspace {
@@ -51,6 +168,20 @@ impl Default for Workspace {
             focused: None,
             layout: Layout::Bsp,
         }
+    }
+}
+impl Workspace {
+    /// Removes a window. The focus stays where it is, unless it was on that window: then it
+    /// goes to the one that takes its place.
+    fn take(&mut self, index: usize) -> Window {
+        let window = self.windows.remove(index);
+        self.focused = match self.focused {
+            _ if self.windows.is_empty() => None,
+            Some(focused) if focused > index => Some(focused - 1),
+            Some(focused) => Some(focused.min(self.windows.len() - 1)),
+            None => None,
+        };
+        window
     }
 }
 impl Default for CompositorState {
@@ -69,6 +200,10 @@ impl Default for CompositorState {
                 width: 1280,
                 height: 720,
             },
+            reserved: Reserved::default(),
+            terminal: String::new(),
+            launcher: String::new(),
+            close_requests: Vec::new(),
             next_id: 1,
         }
     }
@@ -83,19 +218,65 @@ struct Subscriber {
 
 impl CompositorState {
     pub fn from_settings(layout: &str, inner_gap: u32, outer_gap: u32) -> Self {
-        let mut state = Self::default();
-        state.inner_gap = inner_gap;
-        state.outer_gap = outer_gap;
-        let layout = match layout.to_ascii_lowercase().as_str() {
-            "master-stack" | "master_stack" => Layout::MasterStack,
-            "floating" => Layout::Floating,
-            "monocle" => Layout::Monocle,
-            _ => Layout::Bsp,
+        let mut state = Self {
+            inner_gap: inner_gap.min(MAX_GAP),
+            outer_gap: outer_gap.min(MAX_GAP),
+            ..Self::default()
         };
+        let layout = layout_by_name(layout).unwrap_or(Layout::Bsp);
         for workspace in state.workspaces.values_mut() {
             workspace.layout = layout.clone();
         }
         state
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn from_config(config: &Config) -> Self {
+        let general = &config.general;
+        let mut state = Self::from_settings(&general.layout, general.inner_gap, general.outer_gap);
+        state.terminal = general.terminal.clone();
+        state.launcher = general.launcher.clone();
+        state
+    }
+
+    /// Takes over the settings that can change while windows are open.
+    pub fn reconfigure(&mut self, config: &Config) -> Vec<Event> {
+        let fresh = Self::from_config(config);
+        self.inner_gap = fresh.inner_gap;
+        self.outer_gap = fresh.outer_gap;
+        self.terminal = fresh.terminal;
+        self.launcher = fresh.launcher;
+        for (id, workspace) in fresh.workspaces {
+            if let Some(current) = self.workspaces.get_mut(&id) {
+                current.layout = workspace.layout;
+            }
+        }
+        self.retile();
+        vec![Event::ConfigReloaded]
+    }
+
+    /// Windows whose clients should be asked to close, each reported once.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn take_close_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.close_requests)
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_title(&mut self, id: &str, title: &str) {
+        let windows = self.workspaces.values_mut().flat_map(|ws| &mut ws.windows);
+        if let Some(window) = windows.into_iter().find(|window| window.id == id) {
+            // Bounded, so that a list of all windows always fits in one reply.
+            window.title = title.chars().take(MAX_TITLE_CHARS).collect();
+        }
+    }
+
+    /// The visible windows from front to back: the focused one, floating ones, the others.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn front_to_back(&self) -> Vec<&Window> {
+        let workspace = &self.workspaces[&self.active_workspace];
+        let mut windows: Vec<(usize, &Window)> = workspace.windows.iter().enumerate().collect();
+        windows.sort_by_key(|(i, window)| (Some(*i) != workspace.focused, !window.floating));
+        windows.into_iter().map(|(_, window)| window).collect()
     }
 
     pub fn add_window(&mut self, title: impl Into<String>) -> String {
@@ -116,18 +297,32 @@ impl CompositorState {
         id
     }
 
-    pub fn remove_window(&mut self, id: &str) -> Option<Event> {
+    /// Forgets a window whose client has closed it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn remove_window(&mut self, id: &str) -> Vec<Event> {
+        let previous_focus = self.focused_window().map(|window| window.id.clone());
+        let mut events = Vec::new();
         for workspace in self.workspaces.values_mut() {
             if let Some(index) = workspace.windows.iter().position(|window| window.id == id) {
-                workspace.windows.remove(index);
-                workspace.focused = workspace.windows.len().checked_sub(1);
-                self.retile();
-                return Some(Event::WindowClosed {
+                workspace.take(index);
+                events.push(Event::WindowClosed {
                     window_id: id.to_owned(),
                 });
             }
         }
-        None
+        self.close_requests.retain(|request| request != id);
+        self.retile();
+        self.push_focus_event(previous_focus, &mut events);
+        events
+    }
+
+    fn push_focus_event(&self, previous: Option<String>, events: &mut Vec<Event>) {
+        let current = self.focused_window().map(|window| window.id.clone());
+        if current != previous {
+            if let Some(window_id) = current {
+                events.push(Event::WindowFocused { window_id });
+            }
+        }
     }
 
     pub fn focused_window(&self) -> Option<&Window> {
@@ -149,8 +344,7 @@ impl CompositorState {
             Command::MoveToWorkspace(id) if (1..=9).contains(id) => {
                 let source = self.workspaces.get_mut(&self.active_workspace).unwrap();
                 if let Some(index) = source.focused {
-                    let window = source.windows.remove(index);
-                    source.focused = source.windows.len().checked_sub(1);
+                    let window = source.take(index);
                     let target = self.workspaces.get_mut(id).unwrap();
                     target.windows.push(window);
                     target.focused = Some(target.windows.len() - 1);
@@ -165,31 +359,26 @@ impl CompositorState {
                     window.floating = !window.floating;
                 }
             }
+            Command::SetGaps { inner, outer } if *inner.max(outer) > MAX_GAP => {
+                return Err(format!("gaps must be at most {MAX_GAP} pixels"));
+            }
             Command::SetGaps { inner, outer } => {
                 self.inner_gap = *inner;
                 self.outer_gap = *outer;
             }
             Command::SetLayout(layout) => self.active_mut().unwrap().layout = layout.clone(),
             Command::KillActive => {
-                let ws = self.active_mut().unwrap();
-                if let Some(index) = ws.focused {
-                    let window = ws.windows.remove(index);
-                    events.push(Event::WindowClosed {
-                        window_id: window.id,
-                    });
-                    ws.focused = ws.windows.len().checked_sub(1);
+                // The window goes, and the event is sent, when its client has closed it. A
+                // client may ask about unsaved work first, or refuse.
+                if let Some(id) = previous_focus.clone() {
+                    self.close_requests.push(id);
                 }
             }
             Command::Quit => self.quit_requested = true,
             Command::Spawn(_) | Command::ReloadConfig => {}
         }
         self.retile();
-        let new_focus = self.focused_window().map(|window| window.id.clone());
-        if new_focus != previous_focus {
-            if let Some(window_id) = new_focus {
-                events.push(Event::WindowFocused { window_id });
-            }
-        }
+        self.push_focus_event(previous_focus, &mut events);
         Ok(events)
     }
 
@@ -235,7 +424,7 @@ impl CompositorState {
     }
 
     pub fn retile(&mut self) {
-        let area = inset(self.output, self.outer_gap);
+        let area = inset(self.usable_area(), self.outer_gap);
         for ws in self.workspaces.values_mut() {
             let tiled = ws.windows.iter().filter(|w| !w.floating).count();
             let rects = layout_rects(area, tiled, &ws.layout, self.inner_gap);
@@ -245,6 +434,24 @@ impl CompositorState {
                     window.rect = rect;
                 }
             }
+        }
+    }
+
+    /// The output without the strips that bars have reserved.
+    fn usable_area(&self) -> Rect {
+        let Rect {
+            x,
+            y,
+            width,
+            height,
+        } = self.output;
+        let left = self.reserved.left.min(width);
+        let top = self.reserved.top.min(height);
+        Rect {
+            x: x.saturating_add_unsigned(left),
+            y: y.saturating_add_unsigned(top),
+            width: (width - left).saturating_sub(self.reserved.right),
+            height: (height - top).saturating_sub(self.reserved.bottom),
         }
     }
 
@@ -259,6 +466,15 @@ impl CompositorState {
             return;
         }
         let current = ws.focused.unwrap_or(0);
+        if matches!(ws.layout, Layout::Monocle | Layout::Floating) {
+            // The windows lie on top of each other, so there is no direction to go by.
+            let count = ws.windows.len();
+            ws.focused = Some(match direction {
+                Direction::Left | Direction::Up => (current + count - 1) % count,
+                Direction::Right | Direction::Down => (current + 1) % count,
+            });
+            return;
+        }
         let current_rect = ws.windows[current].rect;
         let (cx, cy) = center(current_rect);
         let candidate = ws
@@ -298,6 +514,8 @@ impl CompositorState {
         ws.focused = Some(j);
     }
 }
+
+const MAX_TITLE_CHARS: usize = 256;
 
 const PRIVACY_STATUS_MAX_BYTES: u64 = 512;
 
@@ -566,15 +784,16 @@ pub fn layout_rects(area: Rect, count: usize, layout: &Layout, gap: u32) -> Vec<
                 let extra = area.height % stack_count as u32;
                 let yoff = i as u32 * h + i.min(extra as usize) as u32;
                 let height = h + u32::from(i < extra as usize);
-                rects.push(
-                    Rect {
-                        x: right_x,
-                        y: area.y + yoff as i32,
-                        width: stack_width,
-                        height,
-                    }
-                    .inset_gap(gap),
-                );
+                // The gap belongs between the windows, not around the stack, which would
+                // put its outer edges out of line with the master window.
+                let above = if i > 0 { gap / 2 } else { 0 };
+                let below = if i + 1 < stack_count { gap / 2 } else { 0 };
+                rects.push(Rect {
+                    x: right_x,
+                    y: area.y + yoff as i32 + above as i32,
+                    width: stack_width,
+                    height: height.saturating_sub(above + below),
+                });
             }
             rects
         }
@@ -586,21 +805,12 @@ pub fn layout_rects(area: Rect, count: usize, layout: &Layout, gap: u32) -> Vec<
     }
 }
 
-trait GapRect {
-    fn inset_gap(self, gap: u32) -> Self;
-}
-impl GapRect for Rect {
-    fn inset_gap(self, gap: u32) -> Self {
-        inset(self, gap / 2)
-    }
-}
-
 fn split_bsp(area: Rect, count: usize, gap: u32, horizontal: bool, out: &mut Vec<Rect>) {
     if count == 1 {
         out.push(area);
         return;
     }
-    let first_count = (count + 1) / 2;
+    let first_count = count.div_ceil(2);
     let second_count = count - first_count;
     if horizontal {
         let half = area.width / 2;
@@ -876,6 +1086,220 @@ mod tests {
         };
         assert_eq!(read_privacy_status_file(&path), expected);
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn ids(state: &CompositorState, workspace: u8) -> Vec<String> {
+        let windows = &state.workspaces[&workspace].windows;
+        windows.iter().map(|window| window.id.clone()).collect()
+    }
+
+    #[test]
+    fn closing_waits_for_the_client() {
+        // The window used to vanish from the layout while its program kept running unseen.
+        let mut state = CompositorState::default();
+        let id = state.add_window("editor");
+        assert_eq!(state.apply(&Command::KillActive).unwrap(), []);
+        assert_eq!(ids(&state, 1), std::slice::from_ref(&id));
+        assert_eq!(state.take_close_requests(), std::slice::from_ref(&id));
+        assert!(state.take_close_requests().is_empty());
+        assert_eq!(
+            state.remove_window(&id),
+            [Event::WindowClosed { window_id: id }]
+        );
+        assert!(ids(&state, 1).is_empty());
+    }
+
+    #[test]
+    fn a_window_closing_in_the_background_does_not_move_the_focus() {
+        let mut state = CompositorState::default();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|title| state.add_window(title));
+        state
+            .apply(&Command::FocusDirection(Direction::Left))
+            .unwrap();
+        state.workspaces.get_mut(&1).unwrap().focused = Some(1);
+        assert_eq!(state.remove_window(&d).len(), 1);
+        assert_eq!(state.focused_window().unwrap().id, b);
+        assert_eq!(state.remove_window(&a).len(), 1);
+        assert_eq!(state.focused_window().unwrap().id, b);
+        // Closing the focused window hands the focus on, and says so.
+        assert_eq!(
+            state.remove_window(&b),
+            [
+                Event::WindowClosed { window_id: b },
+                Event::WindowFocused {
+                    window_id: c.clone()
+                }
+            ]
+        );
+        state.remove_window(&c);
+        assert!(state.focused_window().is_none());
+        assert_eq!(state.remove_window("no such window"), []);
+    }
+
+    #[test]
+    fn stacked_windows_can_all_be_reached_and_the_focused_one_is_in_front() {
+        for layout in [Layout::Monocle, Layout::Floating] {
+            let mut state = CompositorState::default();
+            state.apply(&Command::SetLayout(layout)).unwrap();
+            for title in ["a", "b", "c"] {
+                state.add_window(title);
+            }
+            let mut seen = Vec::new();
+            for direction in [Direction::Right, Direction::Right, Direction::Up] {
+                state.apply(&Command::FocusDirection(direction)).unwrap();
+                let front = state.front_to_back()[0];
+                assert_eq!(front.id, state.focused_window().unwrap().id);
+                seen.push(front.title.clone());
+            }
+            assert_eq!(seen, ["a", "b", "a"]);
+        }
+        let mut state = CompositorState::default();
+        state.add_window("floats");
+        state.apply(&Command::ToggleFloating).unwrap();
+        state.add_window("tiled");
+        state.add_window("focused");
+        let order: Vec<_> = state.front_to_back().iter().map(|w| &w.title).collect();
+        assert_eq!(order, ["focused", "floats", "tiled"]);
+    }
+
+    #[test]
+    fn absurd_gaps_are_refused_and_never_overflow() {
+        let mut state = CompositorState::default();
+        state.output.x = 100;
+        state.add_window("one");
+        state.add_window("two");
+        for gap in [MAX_GAP + 1, i32::MAX as u32, u32::MAX] {
+            let (inner, outer) = (5, gap);
+            assert!(state.apply(&Command::SetGaps { inner, outer }).is_err());
+            assert!(state
+                .apply(&Command::SetGaps {
+                    inner: gap,
+                    outer: 5
+                })
+                .is_err());
+            CompositorState::from_settings("bsp", gap, gap).retile();
+        }
+        assert_eq!((state.inner_gap, state.outer_gap), (5, 10));
+    }
+
+    #[test]
+    fn tiled_windows_stay_apart_and_inside_the_area() {
+        let area = Rect {
+            x: 10,
+            y: 30,
+            width: 1900,
+            height: 1000,
+        };
+        for layout in [Layout::Bsp, Layout::MasterStack] {
+            for count in 1..=12 {
+                for gap in [0, 1, 5, 8, 20] {
+                    let rects = layout_rects(area, count, &layout, gap);
+                    assert_eq!(rects.len(), count);
+                    let right = |r: &Rect| r.x + r.width as i32;
+                    let bottom = |r: &Rect| r.y + r.height as i32;
+                    // Together the windows reach every edge of the area.
+                    assert_eq!(rects.iter().map(|r| r.x).min(), Some(area.x));
+                    assert_eq!(rects.iter().map(|r| r.y).min(), Some(area.y));
+                    assert_eq!(rects.iter().map(right).max(), Some(right(&area)));
+                    assert_eq!(rects.iter().map(bottom).max(), Some(bottom(&area)));
+                    for (i, a) in rects.iter().enumerate() {
+                        for b in &rects[i + 1..] {
+                            let dx = (b.x - right(a)).max(a.x - right(b));
+                            let dy = (b.y - bottom(a)).max(a.y - bottom(b));
+                            let apart = dx.max(dy);
+                            assert!(apart >= gap as i32 / 2 * 2, "{layout:?} {count} {gap}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_top_bar_gets_its_strip_and_the_windows_get_the_rest() {
+        let mut state = CompositorState::default();
+        let bar = LayerRequest {
+            height: 28,
+            top: true,
+            left: true,
+            right: true,
+            exclusive: 28,
+            ..LayerRequest::default()
+        };
+        // It used to be given the whole output, and covered every window.
+        assert_eq!(
+            bar.place(state.output),
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 28
+            }
+        );
+        bar.reserve(&mut state.reserved);
+        state.outer_gap = 0;
+        state.add_window("one");
+        assert_eq!(
+            state.workspaces[&1].windows[0].rect,
+            Rect {
+                x: 0,
+                y: 28,
+                width: 1280,
+                height: 692
+            }
+        );
+    }
+
+    #[test]
+    fn layer_surfaces_follow_their_anchors_and_margins() {
+        let output = Rect {
+            x: 0,
+            y: 0,
+            width: 1000,
+            height: 500,
+        };
+        let place = |request: LayerRequest| {
+            let r = request.place(output);
+            (r.x, r.y, r.width, r.height)
+        };
+        let centered = LayerRequest {
+            width: 200,
+            height: 100,
+            ..LayerRequest::default()
+        };
+        assert_eq!(place(centered), (400, 200, 200, 100));
+        let corner = LayerRequest {
+            bottom: true,
+            right: true,
+            margin_bottom: 5,
+            margin_right: 10,
+            exclusive: 50,
+            ..centered
+        };
+        assert_eq!(place(corner), (790, 395, 200, 100));
+        let mut reserved = Reserved::default();
+        corner.reserve(&mut reserved);
+        assert_eq!(reserved, Reserved::default(), "a corner reserves nothing");
+        let hostile = LayerRequest {
+            width: u32::MAX,
+            margin_left: i32::MIN,
+            margin_right: i32::MIN,
+            left: true,
+            exclusive: u32::MAX,
+            ..LayerRequest::default()
+        };
+        assert_eq!(hostile.place(output).width, 1000);
+        hostile.reserve(&mut reserved);
+        let mut state = CompositorState {
+            reserved: Reserved {
+                top: u32::MAX,
+                bottom: u32::MAX,
+                left: u32::MAX,
+                right: u32::MAX,
+            },
+            ..CompositorState::default()
+        };
+        state.add_window("squeezed");
     }
 
     #[test]
