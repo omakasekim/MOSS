@@ -75,6 +75,15 @@ fn parse_request(words: &[String]) -> Result<Request, String> {
             "invalid direction '{value}'; use left, right, up, or down"
         )),
     };
+    let operands = match cmd.as_str() {
+        "spawn" => usize::MAX,
+        "gaps" => 2,
+        "focus" | "move" | "workspace" | "move-to-workspace" | "layout" | "subscribe" => 1,
+        _ => 0,
+    };
+    if let Some(extra) = words.get(operands.saturating_add(1)) {
+        return Err(format!("unexpected argument '{extra}' after '{cmd}'"));
+    }
     let command = match cmd.as_str() {
         "focus" => Command::FocusDirection(direction(arg(1, "direction")?)?),
         "move" => Command::MoveWindow(direction(arg(1, "direction")?)?),
@@ -128,7 +137,6 @@ fn parse_request(words: &[String]) -> Result<Request, String> {
             };
             return Ok(Request::Subscribe { events });
         }
-        "help" | "--help" | "-h" => return Err(usage()),
         _ => return Err(format!("unknown command '{cmd}'\n{}", usage())),
     };
     Ok(Request::Command(command))
@@ -167,7 +175,8 @@ Commands:\n\
   focus DIR | move DIR                 Focus/move window (left/right/up/down)\n\
   workspace N | move-to-workspace N    Switch/move window to workspace 1..9\n\
   toggle-floating | layout MODE        MODE: bsp, master-stack, floating, monocle\n\
-  gaps INNER OUTER | spawn COMMAND...\n\
+  gaps INNER OUTER                     Gaps between and around windows, in pixels\n\
+  spawn COMMAND...                     Run a command line in the compositor's session\n\
   kill-active | reload-config | quit\n\
   workspaces | windows | active-window | outputs | version\n\
   privacy status                        Show sanitized coarse privacy state\n\
@@ -178,6 +187,11 @@ Global options: --json, --socket PATH"
 
 fn main() {
     if let Err(error) = run() {
+        let io_error = error.downcast_ref::<std::io::Error>();
+        if io_error.is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+            // The reader of the output has seen enough, like `head` in a pipeline.
+            return;
+        }
         eprintln!("mossctl: {error}");
         std::process::exit(2);
     }
@@ -185,12 +199,20 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        Some("help" | "--help" | "-h")
+    ) {
+        println!("{}", usage());
+        return Ok(());
+    }
     let options = parse_options(&args)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let path = options.socket.unwrap_or_else(socket_path);
     let mut stream = UnixStream::connect(&path)
         .map_err(|e| format!("cannot connect to {}: {e}", path.display()))?;
-    write_frame(&mut stream, &RequestFrame::new(1, options.request.clone()))?;
+    write_frame(&mut stream, &RequestFrame::new(1, options.request.clone()))
+        .map_err(|e| e.to_string())?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let response: ResponseFrame =
         read_frame(&mut reader)?.ok_or("compositor closed the socket without a response")?;
@@ -229,15 +251,16 @@ fn validate_response(response: &ResponseFrame, expected_id: u64) -> Result<(), B
 }
 
 fn print_reply(response: &ResponseFrame, json: bool) -> Result<(), Box<dyn Error>> {
-    match &response.reply {
+    let text = match &response.reply {
         Reply::Error { code, message } => return Err(format!("{code}: {message}").into()),
-        Reply::Ok if !json => println!("ok"),
-        _ if json => println!("{}", serde_json::to_string(&response.reply)?),
-        Reply::Data(data) => println!("{}", serde_json::to_string_pretty(data)?),
-        Reply::Event(event) => println!("{}", serde_json::to_string(event)?),
-        Reply::Ok => println!("{}", serde_json::to_string(&response.reply)?),
-    }
-    std::io::stdout().flush()?;
+        reply if json => serde_json::to_string(reply)?,
+        Reply::Ok => "ok".to_owned(),
+        Reply::Data(data) => serde_json::to_string_pretty(data)?,
+        Reply::Event(event) => serde_json::to_string(event)?,
+    };
+    let mut stdout = std::io::stdout();
+    writeln!(stdout, "{text}")?;
+    stdout.flush()?;
     Ok(())
 }
 
@@ -282,6 +305,19 @@ mod tests {
         assert!(parse_request(&words("workspace 0")).is_err());
         assert!(parse_request(&words("focus diagonal")).is_err());
         assert!(parse_request(&words("gaps x 2")).is_err());
+        // `quit` used to run whatever came after it.
+        for extra in [
+            "quit --help",
+            "workspace 1 2",
+            "gaps 1 2 3",
+            "windows --json",
+        ] {
+            assert!(parse_request(&words(extra)).is_err(), "{extra}");
+        }
+        assert_eq!(
+            parse_request(&words("spawn foot -e top")).unwrap(),
+            Request::Command(Command::Spawn("foot -e top".into()))
+        );
         let options = parse_options(&words("--json --socket /tmp/moss.sock quit")).unwrap();
         assert!(options.json);
         assert_eq!(options.socket.unwrap(), PathBuf::from("/tmp/moss.sock"));

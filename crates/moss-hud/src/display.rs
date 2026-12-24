@@ -49,8 +49,8 @@ pub fn paint_status(canvas: &mut [u8], width: u32, height: u32, text: &str) {
         return;
     }
     let background = [0x18, 0x1c, 0x24, 0xff];
-    for pixel in canvas[..width * height * 4].chunks_exact_mut(4) {
-        pixel.copy_from_slice(&background);
+    for pixel in canvas[..width * height * 4].as_chunks_mut::<4>().0 {
+        *pixel = background;
     }
 
     let scale = 2_usize;
@@ -164,11 +164,13 @@ mod tests {
         let mut canvas = vec![0; 320 * 28 * 4];
         paint_status(&mut canvas, 320, 28, "MOSS NET ONLINE");
         assert!(canvas
-            .chunks_exact(4)
-            .any(|pixel| pixel == [0xe9, 0xed, 0xf2, 0xff]));
+            .as_chunks::<4>()
+            .0
+            .contains(&[0xe9, 0xed, 0xf2, 0xff]));
         assert!(canvas
-            .chunks_exact(4)
-            .any(|pixel| pixel == [0x18, 0x1c, 0x24, 0xff]));
+            .as_chunks::<4>()
+            .0
+            .contains(&[0x18, 0x1c, 0x24, 0xff]));
         let mut undersized = vec![0; 8];
         paint_status(&mut undersized, 320, 28, "MOSS");
         assert_eq!(undersized, vec![0; 8]);
