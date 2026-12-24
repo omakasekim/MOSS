@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "moss"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calloop 0.14.5",
  "libc",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "moss-hud"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "calloop 0.13.0",
  "calloop-wayland-source",
@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "moss-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -819,11 +819,11 @@ dependencies = [
 
 [[package]]
 name = "moss-launch"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "moss-ledger"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "sha2",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "mossctl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "moss-ipc",
  "serde_json",

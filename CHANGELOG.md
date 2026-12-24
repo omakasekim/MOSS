@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.0] - 2026-12-24
 
 ### Added
 - `moss-launch` was a placeholder that did nothing. It now lists the installed desktop
