@@ -4,6 +4,7 @@ use std::env;
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +22,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let ledger_path = take_global_file(&mut args)?;
     let (command, rest) = args.split_first().ok_or_else(|| input_error(usage()))?;
+    // Follow a link, so that saving replaces the file it names and not the link.
+    let ledger_path = fs::canonicalize(&ledger_path).unwrap_or(ledger_path);
     match command.as_str() {
         "init" if rest.is_empty() => {
             if ledger_path.exists() {
@@ -39,6 +42,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| input_error("record-build requires a package name"))?;
             let record = parse_build_options(options)?;
             let entry = build_record(package, record)?;
+            let _lock = lock_ledger(&ledger_path)?;
             let mut ledger = load_ledger(&ledger_path)?;
             ledger["builds"]
                 .as_array_mut()
@@ -53,7 +57,9 @@ fn run() -> Result<(), Box<dyn Error>> {
                 .ok_or_else(|| input_error("vendor-check requires a vendor directory"))?;
             let lockfile = parse_lockfile_option(options)?;
             let entry = vendor_record(Path::new(vendor_dir), lockfile.as_deref())?;
+            let _lock = lock_ledger(&ledger_path)?;
             let mut ledger = load_ledger(&ledger_path)?;
+            let comparison = compare_with_last(&ledger, &entry);
             ledger["vendor_states"]
                 .as_array_mut()
                 .ok_or_else(|| input_error("ledger vendor_states field is not an array"))?
@@ -65,8 +71,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 entry["file_count"].as_u64().unwrap_or(0),
                 entry["total_bytes"].as_u64().unwrap_or(0)
             );
+            println!("{comparison}");
         }
         "show" if rest.is_empty() => {
+            if !ledger_path.exists() {
+                return Err(input_error(format!("no ledger at {}", ledger_path.display())).into());
+            }
             let ledger = load_ledger(&ledger_path)?;
             println!("{}", serde_json::to_string_pretty(&ledger)?);
         }
@@ -202,23 +212,21 @@ fn vendor_record(vendor_dir: &Path, lockfile: Option<&Path>) -> Result<Value, Bo
     }
     let mut files = Vec::new();
     collect_vendor_files(&root, &mut files)?;
-    files.sort_by_key(|path| {
-        path.strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-    });
+    // Names are hashed as the bytes they are. Turned into text, different names could become
+    // the same one, and a file could be exchanged without changing the digest.
+    let name = |path: &Path| -> Vec<u8> {
+        let relative = path.strip_prefix(&root).unwrap_or(path);
+        relative.as_os_str().as_bytes().to_vec()
+    };
+    files.sort_by_key(|path| name(path));
 
     let mut hasher = Sha256::new();
     let mut total_bytes = 0u64;
     for path in &files {
-        let relative = path
-            .strip_prefix(&root)?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let relative = name(path);
         let metadata = fs::metadata(path)?;
         hasher.update((relative.len() as u64).to_be_bytes());
-        hasher.update(relative.as_bytes());
+        hasher.update(&relative);
         hasher.update(metadata.len().to_be_bytes());
         let mut file = File::open(path)?;
         let mut buffer = [0u8; 16 * 1024];
@@ -307,10 +315,13 @@ fn empty_ledger() -> Value {
 }
 
 fn load_ledger(path: &Path) -> Result<Value, Box<dyn Error>> {
-    if !path.exists() {
-        return Ok(empty_ledger());
-    }
-    let ledger: Value = serde_json::from_slice(&fs::read(path)?)?;
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(empty_ledger()),
+        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+    };
+    let ledger: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     if ledger["schema_version"].as_u64() != Some(SCHEMA_VERSION)
         || !ledger["builds"].is_array()
         || !ledger["vendor_states"].is_array()
@@ -320,13 +331,44 @@ fn load_ledger(path: &Path) -> Result<Value, Box<dyn Error>> {
     Ok(ledger)
 }
 
-fn save_ledger(path: &Path, ledger: &Value) -> Result<(), Box<dyn Error>> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
+fn ledger_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
+}
+
+/// Keeps other `moss-ledger` processes from changing the ledger until the result is dropped.
+/// Packages are often built in parallel, and a record added between another process's read
+/// and its write would be lost. The lock is on the folder, because saving replaces the file.
+fn lock_ledger(path: &Path) -> io::Result<File> {
+    let dir = ledger_dir(path);
+    fs::create_dir_all(dir)?;
+    let lock = File::open(dir)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Says whether a vendored tree still is what the ledger recorded last for the same folder.
+fn compare_with_last(ledger: &Value, entry: &Value) -> String {
+    let states = ledger["vendor_states"].as_array().map(Vec::as_slice);
+    let last = states
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(|state| state["path"] == entry["path"]);
+    match last {
+        None => "first record of this folder".into(),
+        Some(last) if last["sha256"] == entry["sha256"] => "unchanged since the last record".into(),
+        Some(last) => format!(
+            "CHANGED since the last record, which was {}",
+            last["sha256"].as_str().unwrap_or("unknown")
+        ),
+    }
+}
+
+fn save_ledger(path: &Path, ledger: &Value) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(ledger_dir(path))?;
     let bytes = serde_json::to_vec_pretty(ledger)?;
     let temp = path.with_extension(format!("tmp-{}", std::process::id()));
     let write_result = (|| -> io::Result<()> {
@@ -411,6 +453,36 @@ mod tests {
         assert_eq!(first["file_count"], 2);
         assert!(first["cargo_lock"]["sha256"].is_string());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn different_file_names_give_different_digests() {
+        let digest = |name: &str| {
+            let dir = temporary_dir("names");
+            fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+            fs::write(dir.join(name), b"same").unwrap();
+            let record = vendor_record(&dir, None).unwrap();
+            fs::remove_dir_all(dir).unwrap();
+            record["sha256"].as_str().unwrap().to_owned()
+        };
+        assert_ne!(digest("src/lib.rs"), digest("src\\lib.rs"));
+        // The digest of ordinary trees must stay what earlier versions recorded.
+        let mut expected = Sha256::new();
+        expected.update(10u64.to_be_bytes());
+        expected.update(b"src/lib.rs");
+        expected.update(4u64.to_be_bytes());
+        expected.update(b"same");
+        assert_eq!(digest("src/lib.rs"), hex(&expected.finalize()));
+    }
+
+    #[test]
+    fn a_changed_vendor_tree_is_pointed_out() {
+        let entry = |path: &str, sha: &str| json!({"path": path, "sha256": sha});
+        let mut ledger = empty_ledger();
+        assert!(compare_with_last(&ledger, &entry("/v", "a")).starts_with("first"));
+        ledger["vendor_states"] = json!([entry("/v", "a"), entry("/v", "b"), entry("/w", "a")]);
+        assert!(compare_with_last(&ledger, &entry("/v", "b")).starts_with("unchanged"));
+        assert!(compare_with_last(&ledger, &entry("/v", "a")).starts_with("CHANGED"));
     }
 
     #[test]
