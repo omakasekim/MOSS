@@ -55,7 +55,7 @@ moss-ledger record-build zlib --version 1.3.1 --system autotools \
 moss-ledger vendor-check .cargo/vendor --lockfile Cargo.lock
 ```
 
-Build records capture the current C/C++/linker/Rust flag environment, rustc version, target, and SHA-256/size for each supplied artifact. `vendor-check` computes a deterministic SHA-256 over sorted vendor paths, lengths, and contents, and records the Cargo.lock checksum. Run `moss-ledger show` to inspect the ledger. The ledger does not infer whether the flags were honored; pair it with the binary checks below.
+Build records capture the current C/C++/linker/Rust flag environment, rustc version, target, and SHA-256/size for each supplied artifact. `vendor-check` computes a deterministic SHA-256 over sorted vendor paths, lengths, and contents, records the Cargo.lock checksum, and says whether the tree changed since its last record. Run `moss-ledger show` to inspect the ledger. The ledger does not infer whether the flags were honored; pair it with the binary checks below.
 
 Rust uses LLVM and the platform linker. The script applies PIC/PIE and linker RELRO/NX flags through `RUSTFLAGS`; it does not claim that C compiler-only FORTIFY or stack-clash flags instrument Rust code. Record rustc version, target triple, linker, effective `RUSTFLAGS`, and any unsupported flags in the ledger. Do not enable a nightly-only Rust hardening switch in a stable build without an explicit toolchain decision.
 
