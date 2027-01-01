@@ -154,6 +154,7 @@ fn open_in_terminal() -> Result<(), Box<dyn Error>> {
     let candidates = preferred.as_deref().into_iter();
     for terminal in candidates.chain(["foot", "alacritty", "xterm"]) {
         let error = Command::new(terminal)
+            .args(window_options(terminal))
             .arg("-e")
             .arg(&own_path)
             .env(MARKER, "1")
@@ -163,6 +164,20 @@ fn open_in_terminal() -> Result<(), Box<dyn Error>> {
         }
     }
     Err("no terminal found (tried $TERMINAL, foot, alacritty, xterm)".into())
+}
+
+/// Options that give the window a name of its own, by which MOSS knows to let it float, and a
+/// size that fits the list.
+fn window_options(terminal: &str) -> &'static [&'static str] {
+    let program = terminal.rsplit('/').next().unwrap_or(terminal);
+    match program {
+        "foot" | "footclient" => &["--app-id=moss-launch", "--window-size-chars=64x24"],
+        "alacritty" => &[
+            "--class=moss-launch",
+            "--option=window.dimensions={columns=64,lines=24}",
+        ],
+        _ => &[],
+    }
 }
 
 #[cfg(test)]

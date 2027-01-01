@@ -20,6 +20,7 @@ pub struct Entry {
 /// The visible applications of all folders by name. An entry in an earlier folder replaces
 /// one with the same file name in a later folder, which is also how a user hides one.
 pub fn load(dirs: &[PathBuf]) -> Vec<Entry> {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
     for dir in dirs {
         collect(dir, "", 0, &mut files);
@@ -27,7 +28,7 @@ pub fn load(dirs: &[PathBuf]) -> Vec<Entry> {
     let mut entries: Vec<Entry> = files
         .values()
         .filter(|path| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES))
-        .filter_map(|path| parse(&fs::read_to_string(path).ok()?))
+        .filter_map(|path| parse(&fs::read_to_string(path).ok()?, &desktop))
         .collect();
     entries.sort_by_key(|entry| entry.name.to_lowercase());
     entries
@@ -52,9 +53,9 @@ fn collect(dir: &Path, prefix: &str, depth: u32, files: &mut BTreeMap<String, Pa
     }
 }
 
-/// Reads one file. Returns nothing for entries that are hidden, not applications, broken, or
-/// whose program is not installed.
-fn parse(text: &str) -> Option<Entry> {
+/// Reads one file. Returns nothing for entries that are hidden, not applications, broken, meant
+/// for other desktops than these, or whose program is not installed.
+fn parse(text: &str, desktop: &str) -> Option<Entry> {
     let mut values = BTreeMap::new();
     let mut in_group = false;
     for line in text.lines().map(str::trim) {
@@ -68,6 +69,16 @@ fn parse(text: &str) -> Option<Entry> {
     }
     let is_true = |key: &str| values.get(key) == Some(&"true");
     if values.get("Type") != Some(&"Application") || is_true("NoDisplay") || is_true("Hidden") {
+        return None;
+    }
+    let names_this_desktop = |key: &str| {
+        let listed = values.get(key)?.split(';').filter(|name| !name.is_empty());
+        let ours: Vec<&str> = desktop.split(':').collect();
+        Some(listed.into_iter().any(|name| ours.contains(&name)))
+    };
+    if names_this_desktop("OnlyShowIn") == Some(false)
+        || names_this_desktop("NotShowIn") == Some(true)
+    {
         return None;
     }
     let text_value = |key: &str| Some(unescape(values.get(key)?)).filter(|v| !v.is_empty());
@@ -179,10 +190,11 @@ mod tests {
     #[test]
     fn only_visible_applications_are_listed() {
         let entry = |extra: &str| {
-            parse(&format!(
+            let text = format!(
                 "# comment\n[Desktop Entry]\nType=Application\nName=App\nExec=app\n{extra}\n\
                  [Desktop Action new]\nName=Other\nExec=other\n"
-            ))
+            );
+            parse(&text, "MOSS:wlroots")
         };
         let plain = entry("").unwrap();
         assert_eq!(
@@ -193,13 +205,30 @@ mod tests {
         assert!(entry("Terminal=true").unwrap().terminal);
         assert_eq!(entry("Path=/srv").unwrap().dir, Some("/srv".into()));
         assert!(entry("TryExec=sh").is_some());
-        for hidden in ["NoDisplay=true", "Hidden=true", "TryExec=/no/such/program"] {
+        for shown in [
+            "OnlyShowIn=GNOME;MOSS;",
+            "NotShowIn=KDE;GNOME",
+            "NotShowIn=",
+        ] {
+            assert!(entry(shown).is_some(), "{shown}");
+        }
+        for hidden in [
+            "NoDisplay=true",
+            "Hidden=true",
+            "TryExec=/no/such/program",
+            "OnlyShowIn=GNOME;KDE;",
+            "OnlyShowIn=",
+            "NotShowIn=KDE;MOSS",
+        ] {
             assert_eq!(entry(hidden), None, "{hidden}");
         }
-        assert_eq!(parse("[Desktop Entry]\nType=Link\nName=A\nExec=a\n"), None);
-        assert_eq!(parse("no entry at all"), None);
+        assert_eq!(
+            parse("[Desktop Entry]\nType=Link\nName=A\nExec=a\n", ""),
+            None
+        );
+        assert_eq!(parse("no entry at all", ""), None);
         let hostile = "[Desktop Entry]\nType=Application\nName=A\u{1b}[2J\nExec=a\n";
-        assert_eq!(parse(hostile).unwrap().name, "A [2J");
+        assert_eq!(parse(hostile, "").unwrap().name, "A [2J");
     }
 
     #[test]
