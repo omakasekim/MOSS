@@ -1,25 +1,84 @@
-# MOSS user configuration template
+# MOSS user configuration template. Every value shown is the default.
 
 [general]
 terminal = "foot"
-backend = "nested" # nested (Winit) or drm (Linux DRM/KMS)
-launch_mode = "choose" # show GUI / CLI picker when `moss` starts
 launcher = "moss-launch"
+# The program that locks the screen. It has to speak ext-session-lock-v1, as swaylock does.
+lock_command = "swaylock -f"
 cli_shell = "" # empty uses $SHELL, then /bin/sh
+# auto, nested (a window of another desktop), or drm (the screens of this computer).
+# auto is nested within a desktop and drm on a console.
+backend = "auto"
+launch_mode = "choose" # choose shows a picker when `moss` starts; gui and cli skip it
 layout = "bsp" # bsp, master-stack, floating, monocle
 inner_gap = 5
 outer_gap = 10
-border_width = 2 # reserved: borders are not drawn yet
+border_width = 2
+focus_follows_mouse = false
 
-# Reserved, like border_width.
+# "#rrggbb" or "#rrggbbaa".
 [colors]
+background = "#090a0e"
 border_active = "#89b4fa"
 border_inactive = "#45475a"
+border_urgent = "#fab387"
 
+# Programs to start with the session, next to one terminal. For a status bar: ["moss-hud"].
 [startup]
 commands = []
 
-# The startup picker is shown on each launch while launch_mode = "choose".
-# CLI mode opens the configured shell inside the current terminal.
-# Keybindings: Super+Return terminal, Super+D launcher, Super+Q close active window.
-# Startup picker: arrow keys move the selection; Enter confirms GUI or CLI mode; q leaves.
+[input]
+# Empty values leave the choice to XKB, which reads XKB_DEFAULT_LAYOUT and so on.
+xkb_layout = "" # for example "us" or "us,kr"
+xkb_variant = ""
+xkb_options = "" # for example "caps:escape,grp:alt_shift_toggle"
+xkb_model = ""
+repeat_rate = 25 # keys per second
+repeat_delay = 500 # milliseconds
+# The following are for the drm backend. Nested, the other desktop decides.
+tap_to_click = true
+natural_scroll = false
+disable_while_typing = true
+left_handed = false
+pointer_speed = 0.0 # from -1 to 1
+
+[cursor]
+theme = "" # empty uses $XCURSOR_THEME, then the default theme
+size = 24
+
+# Seconds without any input. 0 means never. Programs such as video players can hold both off.
+[idle]
+lock_after = 0
+screens_off_after = 0
+
+[security]
+# Input methods and virtual keyboards can read or write every key that is typed. Programs in a
+# sandbox can never be one.
+allow_input_methods = false
+
+# These come on top of the built-in ones, and "none" removes one. The commands are those of
+# mossctl, and also: terminal, launcher.
+[keybindings]
+# "Super+B" = "spawn firefox"
+# "Super+Shift+E" = "none"
+# "XF86AudioMute" = "spawn wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
+
+# One entry for each screen that needs settings. `mossctl outputs` lists the names.
+# [[outputs]]
+# name = "DP-1"
+# enabled = true
+# mode = "2560x1440@144" # empty uses the mode that the screen prefers
+# scale = 1.25
+# position = [0, 0] # without one, it goes to the right of the others
+# transform = "normal" # 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270
+
+# What to do with windows when they open. `*` stands for any text, and the last entry that
+# matches wins.
+# [[rules]]
+# app_id = "org.keepassxc.*"
+# private = true # left blank in screenshots
+# [[rules]]
+# title = "Picture-in-Picture"
+# floating = true
+# workspace = 3
+# fullscreen = false

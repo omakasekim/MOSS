@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=MOSS
+Comment=Security-oriented tiling Wayland compositor
+Exec=moss --mode=gui
+Type=Application
+DesktopNames=MOSS

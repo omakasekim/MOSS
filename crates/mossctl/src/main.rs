@@ -1,6 +1,6 @@
 use moss_ipc::{
-    read_frame, socket_path, write_frame, Command, Direction, EventKind, Layout, Query, Reply,
-    Request, RequestFrame, ResponseFrame, PROTOCOL_VERSION,
+    parse_command, read_frame, socket_path, write_frame, Command, EventKind, Query, Reply, Request,
+    RequestFrame, ResponseFrame, COMMAND_HELP, PROTOCOL_VERSION,
 };
 use std::env;
 use std::error::Error;
@@ -60,129 +60,85 @@ fn parse_request(words: &[String]) -> Result<Request, String> {
         }
         return Err(format!("use `mossctl privacy status`\n{}", usage()));
     }
-    let arg = |index: usize, name: &str| -> Result<&str, String> {
-        words
-            .get(index)
-            .map(String::as_str)
-            .ok_or_else(|| format!("missing {name}\n{}", usage()))
-    };
-    let direction = |value: &str| match value.to_ascii_lowercase().as_str() {
-        "left" | "l" => Ok(Direction::Left),
-        "right" | "r" => Ok(Direction::Right),
-        "up" | "u" => Ok(Direction::Up),
-        "down" | "d" => Ok(Direction::Down),
-        _ => Err(format!(
-            "invalid direction '{value}'; use left, right, up, or down"
-        )),
-    };
-    let operands = match cmd.as_str() {
-        "spawn" => usize::MAX,
-        "gaps" => 2,
-        "focus" | "move" | "workspace" | "move-to-workspace" | "layout" | "subscribe" => 1,
-        _ => 0,
-    };
-    if let Some(extra) = words.get(operands.saturating_add(1)) {
-        return Err(format!("unexpected argument '{extra}' after '{cmd}'"));
+    if cmd == "subscribe" {
+        if let Some(extra) = words.get(2) {
+            return Err(format!("unexpected argument '{extra}' after '{cmd}'"));
+        }
+        let events = match words.get(1) {
+            None => ALL_EVENTS.map(|(_, kind)| kind).to_vec(),
+            Some(names) => names
+                .split(',')
+                .map(parse_event)
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        return Ok(Request::Subscribe { events });
     }
-    let command = match cmd.as_str() {
-        "focus" => Command::FocusDirection(direction(arg(1, "direction")?)?),
-        "move" => Command::MoveWindow(direction(arg(1, "direction")?)?),
-        "workspace" => Command::SwitchWorkspace(workspace(arg(1, "workspace")?)?),
-        "move-to-workspace" => Command::MoveToWorkspace(workspace(arg(1, "workspace")?)?),
-        "toggle-floating" => Command::ToggleFloating,
-        "gaps" => Command::SetGaps {
-            inner: number(arg(1, "inner gap")?, "inner gap")?,
-            outer: number(arg(2, "outer gap")?, "outer gap")?,
-        },
-        "layout" => Command::SetLayout(match arg(1, "layout")?.to_ascii_lowercase().as_str() {
-            "bsp" | "dwindle" => Layout::Bsp,
-            "master-stack" | "master_stack" => Layout::MasterStack,
-            "floating" => Layout::Floating,
-            "monocle" => Layout::Monocle,
-            value => {
-                return Err(format!(
-                    "unknown layout '{value}'; use bsp, master-stack, floating, or monocle"
-                ))
-            }
-        }),
-        "spawn" => {
-            if words.len() < 2 {
-                return Err(format!("spawn requires a command\n{}", usage()));
-            }
-            Command::Spawn(words[1..].join(" "))
-        }
-        "kill-active" => Command::KillActive,
-        "reload-config" => Command::ReloadConfig,
-        "quit" => Command::Quit,
-        "workspaces" => return Ok(Request::Query(Query::GetWorkspaces)),
-        "windows" => return Ok(Request::Query(Query::GetWindows)),
-        "active-window" => return Ok(Request::Query(Query::GetActiveWindow)),
-        "outputs" => return Ok(Request::Query(Query::GetOutputs)),
-        "version" => return Ok(Request::Query(Query::GetVersion)),
-        "privacy-status" => return Ok(Request::Query(Query::GetPrivacyStatus)),
-        "subscribe" => {
-            let events = if words.len() < 2 {
-                vec![
-                    EventKind::WorkspaceChanged,
-                    EventKind::WindowFocused,
-                    EventKind::WindowOpened,
-                    EventKind::WindowClosed,
-                    EventKind::ConfigReloaded,
-                ]
-            } else {
-                words[1]
-                    .split(',')
-                    .map(parse_event)
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            return Ok(Request::Subscribe { events });
-        }
-        _ => return Err(format!("unknown command '{cmd}'\n{}", usage())),
+    let query = match cmd.as_str() {
+        "workspaces" => Some(Query::GetWorkspaces),
+        "windows" => Some(Query::GetWindows),
+        "active-window" => Some(Query::GetActiveWindow),
+        "outputs" => Some(Query::GetOutputs),
+        "version" => Some(Query::GetVersion),
+        "privacy-status" => Some(Query::GetPrivacyStatus),
+        _ => None,
     };
-    Ok(Request::Command(command))
+    if let Some(query) = query {
+        return match words.get(1) {
+            Some(extra) => Err(format!("unexpected argument '{extra}' after '{cmd}'")),
+            None => Ok(Request::Query(query)),
+        };
+    }
+    let command = parse_command(words).map_err(|error| format!("{error}\n{}", usage()))?;
+    Ok(Request::Command(match command {
+        // The compositor runs in another folder, so it is told the whole path.
+        Command::Screenshot { path: Some(path) } => Command::Screenshot {
+            path: Some(absolute(&path)?),
+        },
+        command => command,
+    }))
 }
+
+fn absolute(path: &str) -> Result<String, String> {
+    std::path::absolute(path)
+        .map_err(|error| format!("{path}: {error}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("{path}: the folder's name is not valid UTF-8"))
+}
+
+const ALL_EVENTS: [(&str, EventKind); 8] = [
+    ("workspace-changed", EventKind::WorkspaceChanged),
+    ("window-focused", EventKind::WindowFocused),
+    ("window-opened", EventKind::WindowOpened),
+    ("window-closed", EventKind::WindowClosed),
+    ("config-reloaded", EventKind::ConfigReloaded),
+    ("window-urgent", EventKind::WindowUrgent),
+    ("outputs-changed", EventKind::OutputsChanged),
+    ("lock-changed", EventKind::LockChanged),
+];
 
 fn parse_event(value: &str) -> Result<EventKind, String> {
-    match value.to_ascii_lowercase().as_str() {
-        "workspace-changed" | "workspace_changed" => Ok(EventKind::WorkspaceChanged),
-        "window-focused" | "window_focused" => Ok(EventKind::WindowFocused),
-        "window-opened" | "window_opened" => Ok(EventKind::WindowOpened),
-        "window-closed" | "window_closed" => Ok(EventKind::WindowClosed),
-        "config-reloaded" | "config_reloaded" => Ok(EventKind::ConfigReloaded),
-        _ => Err(format!("unknown event '{value}'")),
-    }
-}
-
-fn number(value: &str, name: &str) -> Result<u32, String> {
-    value
-        .parse()
-        .map_err(|_| format!("{name} must be an unsigned integer"))
-}
-
-fn workspace(value: &str) -> Result<u8, String> {
-    let n: u8 = value
-        .parse()
-        .map_err(|_| "workspace must be a number from 1 to 9".to_string())?;
-    if !(1..=9).contains(&n) {
-        return Err("workspace must be a number from 1 to 9".into());
-    }
-    Ok(n)
+    let wanted = value.to_ascii_lowercase().replace('_', "-");
+    ALL_EVENTS
+        .iter()
+        .find(|(name, _)| *name == wanted)
+        .map(|(_, kind)| kind.clone())
+        .ok_or_else(|| {
+            let names = ALL_EVENTS.map(|(name, _)| name).join(", ");
+            format!("unknown event '{value}'; use {names}")
+        })
 }
 
 fn usage() -> String {
-    "Usage: mossctl [--socket PATH] [--json] COMMAND\n\
+    format!(
+        "Usage: mossctl [--socket PATH] [--json] COMMAND\n\
 Commands:\n\
-  focus DIR | move DIR                 Focus/move window (left/right/up/down)\n\
-  workspace N | move-to-workspace N    Switch/move window to workspace 1..9\n\
-  toggle-floating | layout MODE        MODE: bsp, master-stack, floating, monocle\n\
-  gaps INNER OUTER                     Gaps between and around windows, in pixels\n\
-  spawn COMMAND...                     Run a command line in the compositor's session\n\
-  kill-active | reload-config | quit\n\
+{COMMAND_HELP}\n\
   workspaces | windows | active-window | outputs | version\n\
-  privacy status                        Show sanitized coarse privacy state\n\
+  privacy status                       Show sanitized coarse privacy state\n\
   subscribe [EVENT,...]                Stream compositor events\n\
 Global options: --json, --socket PATH"
-        .into()
+    )
 }
 
 fn main() {
@@ -267,6 +223,7 @@ fn print_reply(response: &ResponseFrame, json: bool) -> Result<(), Box<dyn Error
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moss_ipc::{Direction, Layout};
 
     fn words(input: &str) -> Vec<String> {
         input.split_whitespace().map(str::to_owned).collect()
@@ -301,6 +258,22 @@ mod tests {
     }
 
     #[test]
+    fn events_are_known_by_name() {
+        let Request::Subscribe { events } = parse_request(&words("subscribe")).unwrap() else {
+            panic!("expected a subscription");
+        };
+        assert_eq!(events.len(), ALL_EVENTS.len());
+        assert_eq!(
+            parse_request(&words("subscribe lock-changed,window_urgent")).unwrap(),
+            Request::Subscribe {
+                events: vec![EventKind::LockChanged, EventKind::WindowUrgent]
+            }
+        );
+        assert!(parse_request(&words("subscribe everything")).is_err());
+        assert!(parse_request(&words("subscribe lock-changed extra")).is_err());
+    }
+
+    #[test]
     fn rejects_bad_arguments_and_parses_global_options() {
         assert!(parse_request(&words("workspace 0")).is_err());
         assert!(parse_request(&words("focus diagonal")).is_err());
@@ -318,6 +291,18 @@ mod tests {
             parse_request(&words("spawn foot -e top")).unwrap(),
             Request::Command(Command::Spawn("foot -e top".into()))
         );
+        assert_eq!(
+            parse_request(&words("screenshot /tmp/x/a.png")).unwrap(),
+            Request::Command(Command::Screenshot {
+                path: Some("/tmp/x/a.png".into())
+            })
+        );
+        let Request::Command(Command::Screenshot { path: Some(path) }) =
+            parse_request(&words("screenshot a.png")).unwrap()
+        else {
+            panic!("expected a screenshot with a path");
+        };
+        assert!(path.starts_with('/') && path.ends_with("/a.png"), "{path}");
         let options = parse_options(&words("--json --socket /tmp/moss.sock quit")).unwrap();
         assert!(options.json);
         assert_eq!(options.socket.unwrap(), PathBuf::from("/tmp/moss.sock"));

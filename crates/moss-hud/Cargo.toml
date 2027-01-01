@@ -13,3 +13,4 @@ calloop = "0.13"
 calloop-wayland-source = "0.3"
 smithay-client-toolkit = { version = "0.19.2", default-features = false, features = ["calloop"] }
 wayland-client = "0.31"
+libc = "0.2"

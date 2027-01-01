@@ -1,8 +1,22 @@
 mod backend;
+#[cfg(all(target_os = "linux", feature = "smithay-backend"))]
+mod bindings;
 mod config;
+#[cfg(all(target_os = "linux", feature = "smithay-backend"))]
+mod cursor;
+#[cfg(all(target_os = "linux", feature = "smithay-backend"))]
+mod grabs;
 mod handlers;
+#[cfg(all(target_os = "linux", feature = "smithay-backend"))]
+mod input;
 pub mod ipc_server;
+mod layout;
+mod privacy;
 mod process;
+#[cfg(all(target_os = "linux", feature = "smithay-backend"))]
+mod render;
+#[cfg(all(target_os = "linux", feature = "smithay-backend"))]
+mod screenshot;
 pub mod startup;
 pub mod state;
 

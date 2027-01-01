@@ -1,134 +1,250 @@
-//! Smithay Winit nested backend with a working xdg-shell/shm Wayland display.
+//! A session in a window of another desktop.
 
 use crate::{
+    backend::session::{
+        advertise_buffers, export_environment, import_dmabufs, start, take_screenshots, Session,
+    },
     config::Config,
-    handlers::wayland::{client_data, linux_input_code, WaylandState},
-    ipc_server, process,
-    state::CompositorState as LayoutState,
+    handlers::wayland::{BackendRequest, WaylandState},
+    process,
+    render::{background, Painter},
 };
-use smithay::reexports::winit::platform::pump_events::PumpStatus;
 use smithay::{
     backend::{
-        input::{InputEvent, KeyState, KeyboardKeyEvent},
-        renderer::{
-            element::{
-                surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
-                Kind,
-            },
-            gles::GlesRenderer,
-            utils::draw_render_elements,
-            Color32F, Frame, Renderer,
-        },
-        winit::{self, WinitEvent},
+        egl::EGLDevice,
+        input::{AbsolutePositionEvent, Event, InputEvent, TouchEvent},
+        renderer::{damage::OutputDamageTracker, gles::GlesRenderer},
+        winit::{self, WinitEvent, WinitGraphicsBackend, WinitInput},
     },
-    input::keyboard::FilterResult,
-    reexports::wayland_server::{Display, DisplayHandle},
-    utils::{Rectangle, Transform},
-    wayland::socket::ListeningSocketSource,
+    output::{Mode, Output, OutputModeSource, PhysicalProperties, Subpixel},
+    reexports::{
+        calloop::timer::{TimeoutAction, Timer},
+        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback::Kind,
+        winit::{dpi::LogicalSize, platform::pump_events::PumpStatus, window::Window},
+    },
+    utils::{Logical, Physical, Point, Size, Transform},
+    wayland::presentation::Refresh,
 };
-use std::{error::Error, time::Instant};
+use std::{
+    error::Error,
+    os::unix::fs::MetadataExt,
+    time::{Duration, Instant},
+};
+
+/// Frames per second. The window system does not say what the screen can do.
+const REFRESH: i32 = 60_000;
+const FRAME: Duration = Duration::from_micros(16_667);
 
 pub fn run(config: &Config) -> Result<(), Box<dyn Error>> {
-    let host_wayland_display = std::env::var_os("WAYLAND_DISPLAY");
-    let host_wayland_socket = std::env::var_os("WAYLAND_SOCKET");
-    let mut display: Display<WaylandState> = Display::new()?;
-    let display_handle: DisplayHandle = display.handle();
-    let model = LayoutState::from_config(config);
-    let mut state = WaylandState::new(display_handle, model);
-    let mut event_loop = calloop::EventLoop::<WaylandState>::try_new()?;
-    ipc_server::register(&event_loop.handle(), &moss_ipc::socket_path())?;
+    // The host's display, which the environment stops naming once this session has its own.
+    let (mut backend, mut winit) = winit::init_from_attributes::<GlesRenderer>(
+        Window::default_attributes()
+            .with_inner_size(LogicalSize::new(1280.0, 800.0))
+            .with_title("MOSS"),
+    )?;
+    backend.window().set_cursor_visible(false);
+    let Session {
+        mut event_loop,
+        mut state,
+        display_name,
+        sockets: _sockets,
+    } = start(config)?;
+    // SAFETY: nothing has been started yet that could read the environment at the same time.
+    unsafe { export_environment(&display_name, config) };
 
-    let wayland_socket = ListeningSocketSource::new_auto()?;
-    let display_name = wayland_socket.socket_name().to_string_lossy().into_owned();
-    // SAFETY: startup completes before child processes are spawned; this process
-    // owns the new Wayland display name and no other thread reads the environment.
-    unsafe {
-        std::env::set_var("WAYLAND_DISPLAY", &display_name);
+    let output = Output::new(
+        "MOSS-1".into(),
+        PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: "MOSS".into(),
+            model: "Nested".into(),
+        },
+    );
+    set_mode(&output, backend.window_size());
+    state.add_output(output.clone());
+    // The host turns its window, if anybody does.
+    output.change_current_state(None, Some(Transform::Normal), None, None);
+    state.output_changed(&output);
+    // Without a card, clients use shared memory.
+    if let Some(card) = graphics_card(backend.renderer()) {
+        advertise_buffers(&mut state, backend.renderer(), card);
     }
+
+    let mut painter = Painter::new(&config.cursor);
+    let mut tracker = window_tracker(&output);
+    // The window system wants to be asked regularly, whether or not it has something to say.
     event_loop
         .handle()
-        .insert_source(wayland_socket, |stream, _, state| {
-            if let Err(error) = state.display_handle.insert_client(stream, client_data()) {
-                eprintln!("moss: failed to register Wayland client: {error}");
-            }
+        .insert_source(Timer::immediate(), |_, _, _| {
+            TimeoutAction::ToDuration(FRAME)
         })?;
-
-    let keyboard = state.seat.add_keyboard(Default::default(), 200, 200)?;
-    unsafe {
-        match &host_wayland_display {
-            Some(value) => std::env::set_var("WAYLAND_DISPLAY", value),
-            None => std::env::remove_var("WAYLAND_DISPLAY"),
-        }
-        match &host_wayland_socket {
-            Some(value) => std::env::set_var("WAYLAND_SOCKET", value),
-            None => std::env::remove_var("WAYLAND_SOCKET"),
-        }
-    }
-    let backend_result = winit::init::<GlesRenderer>();
-    unsafe {
-        std::env::set_var("WAYLAND_DISPLAY", &display_name);
-        std::env::remove_var("WAYLAND_SOCKET");
-    }
-    let (mut backend, mut winit) = backend_result?;
     process::spawn_startup(config);
-    let started = Instant::now();
 
-    loop {
-        let status = winit.dispatch_new_events(|event| {
-            if let WinitEvent::Input(InputEvent::Keyboard { event }) = event {
-                let used = state.handle_keybinding(
-                    linux_input_code(event.key_code().raw()),
-                    event.state() == KeyState::Pressed,
-                );
-                let _ = keyboard.input::<(), _>(
-                    &mut state,
-                    event.key_code(),
-                    event.state(),
-                    0.into(),
-                    0,
-                    |_, _, _| match used {
-                        true => FilterResult::Intercept(()),
-                        false => FilterResult::Forward,
-                    },
-                );
-            }
-        });
+    let mut drawn = Instant::now() - FRAME;
+    let mut frames = 0;
+    while !state.layout.quit_requested {
+        let status = winit.dispatch_new_events(|event| handle(&mut state, &output, event));
         if let PumpStatus::Exit(_) = status {
-            return Ok(());
+            break;
         }
-
-        let size = backend.window_size();
-        state.update_output_size(size.w, size.h);
-        state.sync_clients();
-        let damage = Rectangle::from_size(size);
-        {
-            let (renderer, mut framebuffer) = backend.bind()?;
-            let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = state
-                .scene()
-                .iter()
-                .flat_map(|(surface, position)| {
-                    render_elements_from_surface_tree(
-                        renderer,
-                        surface,
-                        *position,
-                        1.0,
-                        1.0,
-                        Kind::Unspecified,
-                    )
-                })
-                .collect();
-            let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
-            frame.clear(Color32F::new(0.035, 0.04, 0.055, 1.0), &[damage])?;
-            draw_render_elements(&mut frame, 1.0, &elements, &[damage])?;
-            let _ = frame.finish()?;
-            state.send_frame_callbacks(started.elapsed().as_millis() as u32);
-            display.dispatch_clients(&mut state)?;
-            display.flush_clients()?;
+        event_loop.dispatch(Some(FRAME), &mut state)?;
+        state.refresh();
+        import_dmabufs(&mut state, backend.renderer());
+        for request in std::mem::take(&mut state.backend_requests) {
+            match request {
+                // The host has the console and the devices.
+                BackendRequest::SwitchConsole(_) | BackendRequest::ConfigureInput => {}
+                BackendRequest::ConfigureOutputs => {
+                    state.configure_output(&output);
+                    output.change_current_state(None, Some(Transform::Normal), None, None);
+                    state.output_changed(&output);
+                }
+            }
         }
-        backend.submit(Some(&[damage]))?;
-        event_loop.dispatch(Some(std::time::Duration::from_millis(1)), &mut state)?;
-        if state.layout.quit_requested {
-            return Ok(());
+        take_screenshots(&mut state, backend.renderer(), &mut painter);
+        if state.needs_redraw && drawn.elapsed() >= FRAME {
+            let fresh = window_tracker(&output);
+            if !same_mode(&tracker, &fresh) {
+                tracker = fresh;
+            }
+            state.needs_redraw = painter.is_animated(&state, &output);
+            drawn = Instant::now();
+            frames += 1;
+            draw(
+                &mut state,
+                &mut backend,
+                &mut painter,
+                &mut tracker,
+                &output,
+                frames,
+            )?;
         }
+        state.display_handle.flush_clients()?;
     }
+    Ok(())
+}
+
+/// Follows what changes in the window. OpenGL counts the rows of a window from the bottom.
+fn window_tracker(output: &Output) -> OutputDamageTracker {
+    let size = output
+        .current_mode()
+        .map_or((1, 1).into(), |mode| mode.size);
+    let scale = output.current_scale().fractional_scale();
+    OutputDamageTracker::new(size, scale, Transform::Flipped180)
+}
+
+fn same_mode(a: &OutputDamageTracker, b: &OutputDamageTracker) -> bool {
+    let mode = |tracker: &OutputDamageTracker| match tracker.mode() {
+        OutputModeSource::Static { size, scale, .. } => Some((*size, *scale)),
+        OutputModeSource::Auto(_) => None,
+    };
+    mode(a) == mode(b)
+}
+
+fn set_mode(output: &Output, size: Size<i32, Physical>) {
+    let mode = Mode {
+        size: (size.w.max(1), size.h.max(1)).into(),
+        refresh: REFRESH,
+    };
+    output.change_current_state(Some(mode), None, None, None);
+    output.set_preferred(mode);
+}
+
+/// The number of the graphics card that the renderer uses, if it uses one.
+fn graphics_card(renderer: &GlesRenderer) -> Option<u64> {
+    let device = EGLDevice::device_for_display(renderer.egl_context().display()).ok()?;
+    let path = device.render_device_path().ok()?;
+    Some(std::fs::metadata(path).ok()?.rdev())
+}
+
+/// A position in the window, as one on the desktop.
+fn on_desktop(output: &Output, x: f64, y: f64) -> Point<f64, Logical> {
+    let scale = output.current_scale().fractional_scale();
+    let location = output.current_location().to_f64();
+    location + Point::<f64, Physical>::from((x, y)).to_logical(scale)
+}
+
+fn handle(state: &mut WaylandState, output: &Output, event: WinitEvent) {
+    match event {
+        WinitEvent::Resized { size, .. } => {
+            set_mode(output, size);
+            state.output_changed(output);
+            state.needs_redraw = true;
+        }
+        WinitEvent::Redraw => state.needs_redraw = true,
+        WinitEvent::CloseRequested => state.layout.quit_requested = true,
+        // The host does not say which keys were let go after it took the keyboard away.
+        WinitEvent::Focus(false) => state.release_all_keys(),
+        WinitEvent::Focus(true) => {}
+        WinitEvent::Input(event) => handle_input(state, output, event),
+    }
+}
+
+fn handle_input(state: &mut WaylandState, output: &Output, event: InputEvent<WinitInput>) {
+    // These positions are in pixels of the window already.
+    match event {
+        InputEvent::PointerMotionAbsolute { event } => {
+            let position = on_desktop(output, event.x(), event.y());
+            state.pointer_moved_to(position, event.time());
+        }
+        InputEvent::TouchDown { event } => {
+            let position = on_desktop(output, event.x(), event.y());
+            state.touch_down(event.slot(), position, event.time_msec());
+            state.touch_frame();
+        }
+        InputEvent::TouchMotion { event } => {
+            let position = on_desktop(output, event.x(), event.y());
+            state.touch_motion(event.slot(), position, event.time_msec());
+            state.touch_frame();
+        }
+        InputEvent::TouchUp { event } => {
+            state.touch_up(event.slot(), event.time_msec());
+            state.touch_frame();
+        }
+        event => state.process_input(event),
+    }
+}
+
+fn draw(
+    state: &mut WaylandState,
+    backend: &mut WinitGraphicsBackend<GlesRenderer>,
+    painter: &mut Painter,
+    tracker: &mut OutputDamageTracker,
+    output: &Output,
+    frames: u64,
+) -> Result<(), Box<dyn Error>> {
+    let age = backend.buffer_age().unwrap_or(0);
+    let asleep = state.outputs_asleep;
+    let damage = {
+        let (renderer, mut framebuffer) = backend.bind()?;
+        let elements = if asleep {
+            Vec::new()
+        } else {
+            painter.elements(renderer, state, 0, output, false)
+        };
+        let background = if asleep {
+            smithay::backend::renderer::Color32F::BLACK
+        } else {
+            background(state)
+        };
+        let result =
+            tracker.render_output(renderer, &mut framebuffer, age, &elements, background)?;
+        result.damage.cloned()
+    };
+    if let Some(damage) = damage {
+        backend.submit(Some(&damage))?;
+        let mut feedback = state.take_feedback(0, output);
+        feedback.presented(
+            state.clock.now(),
+            Refresh::fixed(FRAME),
+            frames,
+            Kind::Vsync,
+        );
+    }
+    state.lock_shown_on(&output.name());
+    if !asleep {
+        state.send_frames(output);
+    }
+    Ok(())
 }

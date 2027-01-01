@@ -1,7 +1,9 @@
 //! Versioned JSON-lines IPC contract shared by MOSS and its companion tools.
 
+mod command;
 mod telemetry;
 
+pub use command::{parse_command, COMMAND_HELP, DEFAULT_RESIZE};
 pub use telemetry::{
     encode_privacy_status_feed, encode_provider_status_feed, parse_privacy_status_feed,
     parse_provider_status_feed, write_privacy_status_feed, write_provider_status_feed,
@@ -13,6 +15,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
+/// The version both sides must agree on. New commands, queries, events, and reply fields do not
+/// change it, since they leave every existing message as it was: an older compositor answers a
+/// command it does not know with `invalid_request`.
 pub const PROTOCOL_VERSION: &str = "0.1.0";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
@@ -76,12 +81,39 @@ pub enum Command {
     SwitchWorkspace(u8),
     MoveToWorkspace(u8),
     ToggleFloating,
-    SetGaps { inner: u32, outer: u32 },
+    SetGaps {
+        inner: u32,
+        outer: u32,
+    },
     SetLayout(Layout),
     Spawn(String),
     KillActive,
     ReloadConfig,
     Quit,
+    /// Focuses the window with this id, on whichever workspace it is.
+    FocusWindow(String),
+    /// Makes the focused window wider (right), narrower (left), taller (down), or shorter (up).
+    Resize {
+        direction: Direction,
+        pixels: u32,
+    },
+    /// Goes on to the next layout: bsp, master-stack, floating, monocle.
+    NextLayout,
+    ToggleFullscreen,
+    ToggleMaximized,
+    FocusOutput(Direction),
+    MoveToOutput(Direction),
+    /// Switches all screens on or off. Input switches them on again.
+    SetOutputsPower(bool),
+    /// Forgets the clipboard and the primary selection.
+    ClearClipboard,
+    /// Starts the configured screen locker.
+    Lock,
+    /// Saves the focused output as a PNG file, which only the owner can read. Without a path,
+    /// it goes to the pictures folder.
+    Screenshot {
+        path: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +160,9 @@ pub enum EventKind {
     WindowOpened,
     WindowClosed,
     ConfigReloaded,
+    WindowUrgent,
+    OutputsChanged,
+    LockChanged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +208,15 @@ pub enum Event {
         window_id: String,
     },
     ConfigReloaded,
+    /// A window asks for attention that it may not take by itself.
+    WindowUrgent {
+        window_id: String,
+    },
+    /// An output was connected, disconnected, or has a new size.
+    OutputsChanged,
+    LockChanged {
+        locked: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

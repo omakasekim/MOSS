@@ -1,6 +1,6 @@
 //! Nonblocking calloop adapter for the shared versioned Unix-socket protocol.
 
-use crate::state::CompositorState;
+use crate::state::{self, CompositorState};
 use calloop::{
     generic::Generic, Interest, LoopHandle, Mode as PollMode, PostAction, RegistrationToken,
 };
@@ -93,7 +93,12 @@ pub fn register<S: IpcState + 'static>(
                             let client = unsafe { client.get_mut() };
                             let response = match read_request(client) {
                                 Ok(Some(frame)) => {
-                                    handle_request(frame, state.compositor_state(), &client.stream)
+                                    let state = state.compositor_state();
+                                    match handle_request(frame, state, &client.stream) {
+                                        Some(response) => response,
+                                        // The answer follows once the work is done.
+                                        None => return Ok(PostAction::Remove),
+                                    }
                                 }
                                 Ok(None) => return Ok(PostAction::Continue),
                                 Err(error) if error.kind() == ErrorKind::InvalidData => {
@@ -114,6 +119,21 @@ pub fn register<S: IpcState + 'static>(
         .map_err(|error| io::Error::other(format!("failed to register MOSS IPC listener: {error}")))
 }
 
+/// Removes the socket at the end of a session.
+pub fn remove_socket(path: &Path) {
+    let is_socket = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket());
+    if is_socket {
+        if let Err(error) = fs::remove_file(path) {
+            eprintln!("moss: could not remove {}: {error}", path.display());
+        }
+    }
+}
+
+/// Answers a request that took a while. The client may have given up, which is fine.
+pub fn answer_later(stream: &UnixStream, response: &ResponseFrame) {
+    let _ = send_response(stream, response);
+}
+
 /// How long a client may take to receive its answer before the compositor moves on.
 const RESPONSE_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -122,7 +142,14 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_millis(250);
 fn send_response(stream: &UnixStream, response: &ResponseFrame) -> io::Result<()> {
     stream.set_write_timeout(Some(RESPONSE_TIMEOUT))?;
     stream.set_nonblocking(false)?;
-    let result = moss_ipc::write_frame(&mut &*stream, response).map_err(io::Error::other);
+    let result = match moss_ipc::write_frame(&mut &*stream, response) {
+        Err(moss_ipc::FrameError::TooLarge) => {
+            let error = ResponseFrame::error(response.id, "too_large", "the answer is too long");
+            moss_ipc::write_frame(&mut &*stream, &error)
+        }
+        result => result,
+    }
+    .map_err(io::Error::other);
     // A subscription keeps using this socket, for events that must never block.
     stream.set_nonblocking(true)?;
     result
@@ -166,23 +193,24 @@ fn read_request(client: &mut IpcClient) -> io::Result<Option<RequestFrame>> {
     }
 }
 
+/// Carries out a request. Returns no answer if one follows later.
 fn handle_request(
     frame: RequestFrame,
     state: &mut CompositorState,
     stream: &UnixStream,
-) -> ResponseFrame {
+) -> Option<ResponseFrame> {
     let id = frame.id;
     if frame.version != PROTOCOL_VERSION {
-        return ResponseFrame::error(
+        return Some(ResponseFrame::error(
             id,
             "version_mismatch",
             format!(
                 "client protocol {}, server protocol {}",
                 frame.version, PROTOCOL_VERSION
             ),
-        );
+        ));
     }
-    match frame.request {
+    Some(match frame.request {
         Request::Command(Command::Spawn(command)) => match crate::process::spawn_shell(&command) {
             Ok(()) => ResponseFrame::ok(id),
             Err(error) => ResponseFrame::error(id, "spawn_failed", error.to_string()),
@@ -195,11 +223,16 @@ fn handle_request(
             }
             Err(error) => ResponseFrame::error(id, "reload_failed", error.to_string()),
         },
-        Request::Command(Command::Quit) => {
-            let events = state.apply(&Command::Quit).unwrap_or_default();
-            state.publish(&events);
-            ResponseFrame::ok(id)
-        }
+        Request::Command(Command::Screenshot { path }) => match stream.try_clone() {
+            Ok(stream) => {
+                state.requests.push(state::Request::Screenshot {
+                    path,
+                    reply: Some((stream, id)),
+                });
+                return None;
+            }
+            Err(error) => ResponseFrame::error(id, "screenshot_failed", error.to_string()),
+        },
         Request::Command(command) => match state.apply(&command) {
             Ok(events) => {
                 state.publish(&events);
@@ -215,13 +248,21 @@ fn handle_request(
             }
             Err(error) => ResponseFrame::error(id, "subscribe_failed", error.to_string()),
         },
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use moss_ipc::{Direction, Event, EventKind, Query, Reply};
+
+    fn handle_request(
+        frame: RequestFrame,
+        state: &mut CompositorState,
+        stream: &UnixStream,
+    ) -> ResponseFrame {
+        super::handle_request(frame, state, stream).expect("an answer at once")
+    }
 
     fn request(id: u64, request: Request) -> RequestFrame {
         RequestFrame::new(id, request)
@@ -326,7 +367,10 @@ mod tests {
         let Reply::Data(windows) = exchange("large", state, &bytes).reply else {
             panic!("expected data");
         };
-        assert_eq!(windows.as_array().unwrap().len(), 3000);
+        let windows = windows.as_array().unwrap();
+        assert_eq!(windows.len(), 3000);
+        // Too much for one answer as a whole, so the titles are shortened and nothing is lost.
+        assert_eq!(windows[2999]["title"], "window 2999 xxxxxxxxxxxxxxxxxxxx");
     }
 
     #[test]
