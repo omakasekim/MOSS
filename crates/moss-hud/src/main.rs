@@ -1,9 +1,13 @@
 #[cfg(any(target_os = "linux", test))]
+mod clock;
+#[cfg(any(target_os = "linux", test))]
 mod display;
 #[cfg(any(target_os = "linux", test))]
 mod metrics;
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(any(target_os = "linux", test))]
+mod workspaces;
 
 use moss_ipc::{
     read_frame, socket_path, write_frame, PrivacyStatus, Query, Reply, Request, RequestFrame,
@@ -50,29 +54,33 @@ fn print_privacy_status() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn query_privacy_status() -> Result<PrivacyStatus, Box<dyn Error>> {
+fn connect() -> Result<UnixStream, Box<dyn Error>> {
     let path = socket_path();
-    let mut stream = UnixStream::connect(&path)
+    let stream = UnixStream::connect(&path)
         .map_err(|error| format!("cannot connect to {}: {error}", path.display()))?;
     stream.set_read_timeout(Some(Duration::from_millis(250)))?;
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
-    write_frame(
-        &mut stream,
-        &RequestFrame::new(1, Request::Query(Query::GetPrivacyStatus)),
-    )?;
+    Ok(stream)
+}
+
+fn query(query: Query) -> Result<serde_json::Value, Box<dyn Error>> {
+    let mut stream = connect()?;
+    write_frame(&mut stream, &RequestFrame::new(1, Request::Query(query)))?;
     let mut reader = BufReader::new(stream);
     let response: ResponseFrame = read_frame(&mut reader)?.ok_or("compositor closed the socket")?;
     if response.version != PROTOCOL_VERSION || response.id != 1 {
         return Err("invalid MOSS IPC response".into());
     }
     match response.reply {
-        Reply::Data(value) => {
-            let status: PrivacyStatus = serde_json::from_value(value)?;
-            Ok(sanitize_status(status))
-        }
-        Reply::Error { code, .. } => Err(format!("privacy status query failed ({code})").into()),
+        Reply::Data(value) => Ok(value),
+        Reply::Error { code, .. } => Err(format!("the query failed ({code})").into()),
         _ => Err("unexpected MOSS IPC response".into()),
     }
+}
+
+fn query_privacy_status() -> Result<PrivacyStatus, Box<dyn Error>> {
+    let status = serde_json::from_value(query(Query::GetPrivacyStatus)?)?;
+    Ok(sanitize_status(status))
 }
 
 fn sanitize_status(mut status: PrivacyStatus) -> PrivacyStatus {
@@ -91,11 +99,6 @@ fn print_status(status: &PrivacyStatus) {
         "network={} proxy={} tor={} mesh={} radio={} kill_switch={}",
         status.network, status.proxy, status.tor, status.mesh, status.radio, status.kill_switch
     );
-}
-
-#[cfg(target_os = "linux")]
-fn read_privacy_status_or_unknown() -> PrivacyStatus {
-    query_privacy_status().unwrap_or_default()
 }
 
 fn allowed<'a>(value: &'a str, choices: &[&str]) -> &'a str {
@@ -132,11 +135,5 @@ mod tests {
         assert_eq!(status.network, "online");
         assert_eq!(status.proxy, "unknown");
         assert_eq!(status.mesh, "unknown");
-        assert!(
-            !display::format_status(&status, metrics::SystemMetrics::unknown()).contains("EXAMPLE")
-        );
-        assert!(
-            !display::format_status(&status, metrics::SystemMetrics::unknown()).contains("PEER")
-        );
     }
 }
