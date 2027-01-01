@@ -60,6 +60,22 @@ fn a_missing_or_damaged_ledger_is_an_error_and_is_left_alone() {
 }
 
 #[test]
+fn a_ledger_keeps_the_permissions_it_was_given() {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("mode");
+    let file = dir.join("ledger.json");
+    let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    let args = ["record-build", "zlib", "--system", "make"];
+    assert!(ledger(&file, &args).output().unwrap().status.success());
+    assert_eq!(mode(), 0o600, "a new ledger is private");
+    std::fs::set_permissions(&file, Permissions::from_mode(0o664)).unwrap();
+    assert!(ledger(&file, &args).output().unwrap().status.success());
+    assert_eq!(mode(), 0o664);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_linked_ledger_stays_a_link() {
     let dir = temp_dir("link");
     let (real, link) = (dir.join("real.json"), dir.join("link.json"));

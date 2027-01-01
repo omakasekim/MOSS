@@ -377,6 +377,10 @@ fn save_ledger(path: &Path, ledger: &Value) -> Result<(), Box<dyn Error>> {
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
+        // The new file takes the place of the old one, which may have been opened to others.
+        if let Ok(previous) = fs::metadata(path) {
+            file.set_permissions(previous.permissions())?;
+        }
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&temp, path)
