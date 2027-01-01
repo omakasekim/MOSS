@@ -8,8 +8,8 @@ From the MOSS source root, with the target Linux Rust toolchain and development 
 
 ```sh
 cargo fmt --all -- --check
-cargo check --workspace --offline
-cargo test --workspace --offline
+cargo check --workspace --features moss/drm-backend --offline
+cargo test --workspace --features moss/drm-backend --offline
 cargo test -p moss-ipc --test status_feeds --offline
 ```
 
@@ -102,13 +102,39 @@ timeout 5s moss-hud
 
 `mossctl` should return valid JSON and only allowlisted coarse privacy states. `moss-hud` should map a top-anchored `wlr-layer-shell` surface and show CPU/memory plus the sanitized states without titles or notification contents; `timeout` normally exits with status 124 after stopping the running HUD. The compositor used for this check must advertise `zwlr_layer_shell_v1`. `moss-hud --privacy-status` remains available for terminal-only diagnostics.
 
+On a console (`backend = "drm"` or `"auto"`), also check what depends on the hardware:
+
+- Plug a monitor out and in again. `mossctl outputs` should follow, and the windows should return to it.
+- Switch to another console with `Ctrl+Alt+F3` and back. Nothing typed there may arrive in a MOSS window.
+- `mossctl outputs-power off`, then move the mouse: the screens go dark and come back.
+- `mossctl quit` and `kill -TERM $(pgrep -x moss)` both give the console back and leave no socket in `$XDG_RUNTIME_DIR`.
+
+Check the lock with a second console at hand, in case the locker cannot check your password:
+
+```sh
+mossctl lock
+pkill -KILL -x swaylock # from the other console
+```
+
+The screen must stay black and locked after the locker is killed, `mossctl screenshot` must fail, and no keybinding but `Super+L` may work. `Super+L` starts a new locker, which unlocks with the password. `swaylock` needs its PAM service file (`/etc/pam.d/swaylock`) for that.
+
+Check that private windows stay out of pictures. Add a rule with `private = true` for a window to the configuration, reload it, and take a screenshot:
+
+```sh
+mossctl reload-config
+mossctl --json screenshot /tmp/check.png
+stat -c '%a' /tmp/check.png
+```
+
+The window should be blank in the picture, and the mode `600`.
+
 ## ELF hardening and native dependency audit
 
 Build the release artifacts with the hardening environment, then inspect each ELF file:
 
 ```sh
 . ./blfs/hardening-env.sh
-cargo build --release --offline --workspace
+cargo build --release --offline --workspace --features moss/drm-backend
 for binary in target/release/moss target/release/mossctl target/release/moss-hud target/release/moss-launch target/release/moss-ledger; do
   test -x "$binary" || continue
   printf '\n== %s ==\n' "$binary"

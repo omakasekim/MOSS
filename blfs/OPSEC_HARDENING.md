@@ -40,7 +40,7 @@ For MOSS:
 
 ```sh
 . ./blfs/hardening-env.sh
-cargo build --release --offline --workspace
+cargo build --release --offline --workspace --features moss/drm-backend
 ```
 
 The C/C++ flags enable PIE, stack protector, stack-clash protection, FORTIFY, format checking, RELRO, eager binding, and a non-executable stack on supported GCC/GNU ld targets. Set `FORTIFY_LEVEL=2` on older glibc/toolchains that do not support level 3. Package build systems can override flags; record the effective flags for each package in `moss-ledger` rather than assuming every upstream build honored them.
@@ -125,26 +125,35 @@ On Linux, MOSS opens only regular, root-owned files that are not writable by gro
 - Generate a primary OpenPGP key on an offline/air-gapped machine when the threat model requires it. Keep the primary key and revocation certificate offline; export only the needed signing/encryption subkeys to the online workstation. Verify fingerprints through an independent channel and keep encrypted offline backups.
 - GnuPG with terminal `pinentry-curses` (or another terminal pinentry) is the default signing/encryption flow. Avoid putting passphrases in command arguments, shell history, environment variables, or MOSS config. Do not enable GnuPG loopback pinentry globally; loopback sends the passphrase to the caller and should be reserved for specifically reviewed automation. GnuPG documents the loopback mode and agent policy: <https://gnupg.org/documentation/manuals/gnupg26/gpg-agent.1.html>.
 - Sequoia OpenPGP is a Rust option for future MOSS tooling. Keep key material in a separate command-line process and avoid linking crypto/key state into the compositor or HUD.
-- Do not install a persistent clipboard-history daemon in a sensitive profile. Disable clipboard persistence where practical, clear the current selection after use, and avoid copying secrets into ordinary GUI applications.
+- Clipboard-history daemons do not work in a MOSS session: only the focused window can read the clipboard. `mossctl clear-clipboard` forgets what was copied or selected, and can be bound to a key. Clear the current selection after use, and avoid copying secrets into ordinary GUI applications.
 - Encrypt swap or disable it according to the machine's operational requirements. Avoid crash dumps and verbose logs for secret-handling tools; minimize key/passphrase lifetime in memory. These steps reduce exposure but do not erase all memory remnants.
 
 ## 5. Messaging and endpoint separation
 
-Use separate OS users/profiles or a dedicated VM for Signal identities that should not mix with general browsing. Keep browser sessions, downloads, contact databases, and notification histories separated. Treat a linked Signal Desktop as another copy of account data: review the linked-device list and choose whether to transfer history during pairing. Signal documents that linking can synchronize recent chat/media history: https://support.signal.org/hc/en-us/articles/360007320551-Linked-Devices. Disable or minimize notification previews in the application and OS. Before screen sharing or recording, hide or stop HUD/notifications and verify that window titles are redacted; never assume screen sharing excludes the status bar. Configure MOSS/HUD to show app names or a generic private-window label instead of sensitive titles. Do not place message contents, contact names, or notification previews in MOSS IPC events or logs.
+Use separate OS users/profiles or a dedicated VM for Signal identities that should not mix with general browsing. Keep browser sessions, downloads, contact databases, and notification histories separated. Treat a linked Signal Desktop as another copy of account data: review the linked-device list and choose whether to transfer history during pairing. Signal documents that linking can synchronize recent chat/media history: https://support.signal.org/hc/en-us/articles/360007320551-Linked-Devices. Disable or minimize notification previews in the application and OS. Before screen sharing or recording, hide or stop HUD/notifications and verify that window titles are redacted; never assume screen sharing excludes the status bar. `moss-hud` shows no titles at all. MOSS offers programs no way to record the screen, and windows with a `private` rule are left blank in its own screenshots. `mossctl windows` does list titles, to the owner of the session only. Do not place message contents, contact names, or notification previews in MOSS IPC events or logs.
 
 ## 6. HUD privacy defaults and service isolation
 
-- Default `moss-hud` to hide window titles and notification bodies; provide an explicit local opt-in for titles. Do not show IP addresses, DNS names, Wi-Fi SSIDs, Tor circuits, or per-process network destinations.
+- `moss-hud` shows no window titles or notification bodies, and has no option to. It must not show IP addresses, DNS names, Wi-Fi SSIDs, Tor circuits, or per-process network destinations.
 - When using systemd on a target BLFS host, evaluate `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=read-only`, `PrivateTmp=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`, and a narrow `RestrictAddressFamilies=` for the HUD. These options are not universal: test each one against the actual `/proc`, `/sys`, Wayland, and IPC paths. Do not copy `PrivateDevices=yes` onto a DRM compositor without verifying device-FD/session behavior. On non-systemd BLFS, keep the same user/group and filesystem boundaries in the init scripts and launch environment.
 
-## 7. Verification and roadmap
+## 7. Screen lock and sandboxes
+
+- Set `lock_after` in `[idle]`, and lock with `Super+L` when leaving. MOSS starts the configured locker and never handles the password itself. While the screen is locked, nothing but the locker is drawn or gets input, and if the locker dies, the screen stays locked.
+- MOSS cannot keep anybody from switching to another console. Leave no shell logged in there.
+- Ending the compositor ends the lock. A shell on another console that stays logged in can do that, so end the login together with the session: `exec moss --mode=gui`.
+- Programs in a sandbox that announces itself with `wp_security_context_v1` (Flatpak 1.16 and later) cannot use the protocols for bars, lockers, and input methods. Programs outside of one can, as they could read your files anyway. Keep untrusted programs in a sandbox.
+- Leave `allow_input_methods` off unless you need an input method. It lets every program outside a sandbox read and write what is typed.
+- The MOSS socket can start programs. It belongs to the session's user alone (mode `0600`). Do not pass `$XDG_RUNTIME_DIR/moss.sock` into a sandbox.
+
+## 8. Verification and roadmap
 
 - Confirm MOSS processes run as the ordinary user: `ps -o user,group,comm -C moss -C moss-hud -C moss-launch -C mossctl`.
 - Confirm no MOSS binary has setuid/setgid bits or file capabilities, and verify only the seat service owns privileged device access.
 - Test seat loss/reacquisition, compositor restart, and `mossctl quit` from an unprivileged session.
 - Test privacy status with missing, malformed, and valid status files; output must contain only the six allowlisted coarse state fields and never provider metadata.
 - Test firewall failure behavior in a disposable network namespace: stop Tor, verify direct egress remains blocked; start Tor, verify proxy traffic works; test IPv4, IPv6, and DNS behavior separately.
-- Test title redaction with a deliberately sensitive window title and during screen-sharing capture.
+- Test that a window with a `private` rule is blank in a screenshot, and that a deliberately sensitive title shows up nowhere in the bar or in `mossctl subscribe`.
 - Add seccomp/Landlock profiles only after syscall/path observation and regression testing. Store selected build flags and verification artifacts in `moss-ledger`.
 
 Primary references: Linux [capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html), system service hardening options [systemd.exec](https://man7.org/linux/man-pages/man5/systemd.exec.5.html), nftables [base chain policy](https://wiki.nftables.org/wiki-nftables/index.php/Configuring_chains), and Tor [stream isolation](https://spec.torproject.org/path-spec/stream-isolation.html).
